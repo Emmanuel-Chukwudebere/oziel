@@ -3,13 +3,14 @@
 Live-first: after the key step, the app IS a realtime voice session
 (Gemini Live, speech-to-speech). Setup happens inside that session —
 Oziel conducts it conversationally and calls tools (save_name, set_voice,
-save_phrase, finish_setup) as facts land. The same tool plumbing is what
-the hands (executor ladder) plug into later.
+save_phrase, finish_setup) as facts land. After setup the same plumbing
+carries the hands (oziel/hands.py) and the settings.
 
 pywebview renders ui/app.html; this Api class is the JS bridge. Each
 bridge call runs on its own thread; live-session events flow back to JS
 through window.evaluate_js.
 """
+import difflib
 import json
 import queue
 import re
@@ -20,7 +21,7 @@ from pathlib import Path
 import webview
 import winsound
 
-from oziel import audio, config, wake
+from oziel import audio, config, guard, hands, voiceprint, wake
 from oziel.live import LiveSession
 from oziel.providers.gemini import GeminiProvider
 
@@ -64,7 +65,72 @@ WAKE_TOOL = {
     ),
     "parameters": {"type": "OBJECT", "properties": {}},
 }
-AWAKE_TOOLS = [SLEEP_TOOL, WAKE_TOOL]
+VOICE_TOOL = {
+    "name": "set_voice",
+    "description": (
+        "Persist the owner's voice choice. Calling this with a voice other "
+        "than the current one switches the session to that voice within a "
+        "couple of seconds — the new voice then introduces itself."
+    ),
+    "parameters": {
+        "type": "OBJECT",
+        "properties": {"voice": {
+            "type": "STRING",
+            "enum": list(VOICES.keys()),
+        }},
+        "required": ["voice"],
+    },
+}
+SETTINGS_TOOLS = [
+    VOICE_TOOL,
+    {
+        "name": "set_verbosity",
+        "description": "brief = one-sentence replies; chatty = a few warm sentences.",
+        "parameters": {"type": "OBJECT", "properties": {"level": {
+            "type": "STRING", "enum": ["brief", "chatty"]}}, "required": ["level"]},
+    },
+    {
+        "name": "set_audio_mode",
+        "description": (
+            "earbuds = full duplex, the owner can talk over you; speakers = "
+            "your mic closes while you talk, so you never hear yourself."
+        ),
+        "parameters": {"type": "OBJECT", "properties": {"mode": {
+            "type": "STRING", "enum": ["earbuds", "speakers"]}}, "required": ["mode"]},
+    },
+]
+SETTINGS_TOOLS.append({
+    "name": "change_go_phrase",
+    "description": (
+        "Change the owner's go-phrase. It works like a password: at least "
+        "two words. First have them say the new phrase twice; if both match, "
+        "call this with it. The laptop then asks for the CURRENT phrase "
+        "before saving (if none is set, it saves at once). "
+        "They can also type a new one in settings (gear icon) with Windows "
+        "Hello — the private way, and the way if they've forgotten it."
+    ),
+    "parameters": {"type": "OBJECT", "properties": {"new_phrase": {"type": "STRING"}},
+                   "required": ["new_phrase"]},
+})
+AWAKE_TOOLS = [SLEEP_TOOL, WAKE_TOOL, *SETTINGS_TOOLS, *hands.TOOLS]
+PHRASE_WAIT = 45  # seconds the owner has to say the go-phrase
+
+
+def phrase_heard(said: str, phrase: str) -> bool:
+    """Did the owner's transcribed speech contain their go-phrase? Checked
+    here on the laptop — the model never sees the phrase or decides this.
+    Fuzzy, because transcripts wobble ("blue mango" / "blue mangoes")."""
+    words = lambda t: re.sub(r"[^a-z0-9 ]+", " ", (t or "").lower()).split()
+    heard, want = words(said), words(phrase)
+    if not want:
+        return False
+    target = " ".join(want)
+    for n in {len(want) - 1, len(want), len(want) + 1} - {0}:
+        for i in range(max(1, len(heard) - n + 1)):
+            got = " ".join(heard[i:i + n])
+            if difflib.SequenceMatcher(None, got, target).ratio() >= 0.8:
+                return True
+    return False
 # said by the owner, these put Oziel to sleep even if the model never calls
 # the tool — the words are the command, the tool is only the fast path
 SLEEP_WORDS = re.compile(
@@ -86,22 +152,7 @@ SETUP_TOOLS = [
             "required": ["name"],
         },
     },
-    {
-        "name": "set_voice",
-        "description": (
-            "Persist the owner's voice choice. Calling this with a voice other "
-            "than the current one switches the session to that voice within a "
-            "couple of seconds — the new voice then introduces itself."
-        ),
-        "parameters": {
-            "type": "OBJECT",
-            "properties": {"voice": {
-                "type": "STRING",
-                "enum": list(VOICES.keys()),
-            }},
-            "required": ["voice"],
-        },
-    },
+    VOICE_TOOL,
     {
         "name": "save_phrase",
         "description": (
@@ -132,6 +183,15 @@ class Api:
         self._window = None  # set by run() before webview.start()
         self._muted = False
         self._wake = wake.WakeListener(self._on_wake_heard)
+        self.hands = hands.Hands(on_notice=self._timer_rang)
+        self._pending: dict | None = None     # a risky action awaiting the go-phrase
+        self._pending_lock = threading.Lock()
+        self._tries = guard.Tries()           # wrong go-phrases -> lockout
+        self._next_kickoff: str | None = None  # first words after a settings restart
+        # the owner's speech this session, for refining the voiceprint
+        self._speech = bytearray()
+        self._adapts = 0
+        self._voice_verified = False
         # live events -> UI on a dedicated thread. evaluate_js is a blocking
         # round-trip into WebView2 (tens of ms); calling it from the live
         # session's asyncio loop stalled the mic uploader and dropped audio.
@@ -204,8 +264,32 @@ class Api:
                 f"of {name or 'your owner'}. Ozi means errand in Igbo. "
                 f"Replies are spoken: {style}, plain text. "
                 + _origin(name) +
-                "You cannot take actions yet — your hands arrive in a coming "
-                "build; be honest and lighthearted about that if asked. "
+                "Your hands: your tools act on this laptop — apps, websites, "
+                "windows, media, volume, brightness, files, search, clipboard, "
+                "typing, clicking, reading what a window shows, timers, "
+                "settings, and run_command (PowerShell) for anything else, "
+                "including installing software with winget. "
+                "Act as soon as you're asked. Typing, keys, clicks and reading "
+                "always name the window with into: to write in Notepad, "
+                "open_app Notepad first, then type_text into 'notepad'. For a "
+                "website's box, open the site, then type_text with its field "
+                "name (list_controls shows the names) and submit to send. "
+                "Fix mistakes with fix_text. Results carry verified: report "
+                "only what's verified ('Typed it — it's in Notepad.'). If "
+                "verified is false or ok is false, say plainly what didn't "
+                "happen; never claim success you can't see. Summarise results; "
+                "never read long output aloud. You can't see the screen as an "
+                "image — you read its buttons, fields and text. "
+                "Go-phrase: when a tool returns needs_go_phrase, say in a few "
+                "words what you're about to do and ask the owner for their "
+                "go-phrase. You don't know it and must never say, guess or "
+                "hint at it — or repeat it if you hear it; the laptop checks "
+                "it, not you. After they speak, just say 'Checking.' and wait "
+                "for a message starting [Oziel], which tells you whether it "
+                "matched and what happened; never claim it's done before "
+                "that. Messages starting [Oziel] come from the app itself. If "
+                "a tool returns locked, say risky actions stay locked until "
+                "they set a go-phrase. "
                 "When they tell you to mute, sleep or stop listening, call "
                 "sleep. You wake when they say your name. If you mishear your "
                 "name often, offer to relearn it with learn_wake_word."
@@ -234,19 +318,23 @@ class Api:
             "one, call set_voice — the switch takes a couple of seconds and the "
             "new voice introduces itself and asks if it's a keeper. When they "
             "settle, call set_voice with the final choice.\n"
-            "4. Go-phrase: explain that risky actions — deleting, sending, "
-            "paying — stay locked behind a spoken phrase only they know. Have "
-            "them say one they'd never say by accident, then have them repeat "
-            "it; if both match, call save_phrase with the exact phrase. They "
-            "may skip; actions stay locked until it's set.\n"
+            "4. Go-phrase: explain that it works like a password. Risky "
+            "actions — deleting, sending, paying — stay locked until they say "
+            "it, and only the laptop checks it. Tell them, briefly: it needs "
+            "at least two words they'd never say by accident; changing it "
+            "later means saying the current one first; three wrong tries lock "
+            "it for five minutes; and if they forget it, they reset it from "
+            "settings with their Windows PIN or fingerprint. Have them say "
+            "one, then repeat it; if both match, call save_phrase with the "
+            "exact phrase. They may skip; actions stay locked until it's set.\n"
             "5. Your name: explain that you sleep when told to — 'go to sleep' "
             "or 'mute' — and wake when they say 'Oziel', so you need to learn "
             "their voice saying it. Tell them: after each of three chimes, say "
             "'Oziel'. Then call learn_wake_word. If it fails, tell them why "
             "and offer one retry; they may skip.\n"
             "6. Call finish_setup, then tell them: just talk anytime, say 'go "
-            "to sleep' to rest me and 'Oziel' to wake me; your hands — real "
-            "actions — arrive in a coming build.\n"
+            "to sleep' to rest me and 'Oziel' to wake me, and ask me to do "
+            "things on the laptop — open apps, music, files and more.\n"
             "Never call a tool for something the owner hasn't confirmed."
             + (" Already done: " + "; ".join(done) + "." if done else "")
         )
@@ -265,6 +353,13 @@ class Api:
         if reason == "wake":
             kickoff = ("Your owner just said your name to wake you. Answer in "
                        "two or three words, like 'Yes?' or 'I'm here.'")
+        elif self._next_kickoff:
+            kickoff, self._next_kickoff = self._next_kickoff, None
+        self._pending = None  # a new session never inherits a half-asked action
+        # only a session opened by a voice-checked wake learns from the mic
+        self._voice_verified = reason == "wake" and voiceprint.PRINT.exists()
+        self._speech.clear()
+        self._adapts = 0
         awake = self.cfg["setup_complete"] and wake.enrolled()
         self._muted = False
         self._live = LiveSession(
@@ -275,6 +370,7 @@ class Api:
             tools=tools,
             on_tool=self._on_tool,
             kickoff=kickoff,
+            on_speech=self._heard_speech if self._voice_verified else None,
         )
         self._live.start()
         return {"ok": True}
@@ -292,7 +388,41 @@ class Api:
             self._live.join(3.0)
         return {"ok": True, "can_wake": self._wake.start()}
 
+    def _heard_speech(self, pcm: bytes) -> None:
+        """Loop thread, so only buffer: the owner's gated speech, up to 8 s."""
+        if len(self._speech) < 8 * 32000:
+            self._speech.extend(pcm)
+
+    def _learn_voice(self) -> None:
+        """After a turn with enough of the owner's speech, fold it into the
+        voiceprint — it learns their room and mic, not just the takes."""
+        if self._adapts >= 3 or len(self._speech) < 2 * 32000:
+            return
+        pcm = bytes(self._speech)
+        self._speech.clear()
+        self._adapts += 1
+
+        def work():
+            import numpy as np
+            vp = voiceprint.Voiceprint.load()
+            if not vp:
+                return
+            speech = np.frombuffer(pcm, np.int16)
+            s = vp.adapt(speech, floor=0.45)
+            note = " — learned" if s is not None and s >= 0.45 else ""
+            # a print from the enrollment takes alone that doesn't know the
+            # owner's talking voice: this session was opened by their name,
+            # so start the print over from what they actually sound like
+            if s is not None and s < 0.45 and vp.weight < voiceprint.SEEDED:
+                note = " — re-learned your voice from this chat" if vp.reseed(speech) else ""
+            print(f"[voice] session speech scores {s if s is None else round(s, 2)}{note}")
+        threading.Thread(target=work, daemon=True).start()
+
     def _on_live_event(self, evt: dict) -> None:
+        if self._pending:
+            self._check_phrase(evt)
+        if evt.get("type") == "turn" and self._voice_verified:
+            self._learn_voice()
         if (evt.get("type") == "you" and self._live
                 and SLEEP_WORDS.search(evt.get("text", ""))):
             self._live.sleep_after_turn()  # after Oziel's reply, however short
@@ -307,8 +437,164 @@ class Api:
             threading.Thread(target=_handoff, daemon=True).start()
         self._push_live(evt)
 
+    # ---- the hands and the go-phrase ----
+    def _hand(self, name: str, args: dict) -> dict:
+        phrase = self.cfg.get("confirm_phrase")
+        res = self.hands.call(name, args, can_confirm=bool(phrase))
+        if res.get("status") == "needs_go_phrase" and (wait := self._tries.locked_for()):
+            return self._locked_out(wait)
+        if res.get("status") == "needs_go_phrase":
+            with self._pending_lock:
+                same = (self._pending and self._pending["name"] == name
+                        and self._pending["args"] == args)
+                if not same:
+                    token = object()
+                    self._pending = {"name": name, "args": args, "token": token,
+                                     "summary": res["summary"],
+                                     "run": lambda: self.hands.call(
+                                         name, args, confirmed=True, can_confirm=True),
+                                     "armed": False, "heard": False}
+                    threading.Timer(PHRASE_WAIT, self._phrase_timeout,
+                                    args=(token,)).start()
+            self._push_live({"type": "notice", "text": "say your go-phrase"})
+            res["next"] = ("Say what you're about to do in a few words and ask "
+                           "for the go-phrase. Then wait for the [Oziel] message.")
+        elif res.get("ok"):
+            self._push_live({"type": "hand", "name": name})
+        return res
+
+    def _locked_out(self, wait: int) -> dict:
+        return {"ok": False, "status": "locked",
+                "error": (f"too many wrong go-phrases — go-phrase actions are "
+                          f"locked for {max(1, round(wait / 60))} more minute(s)")}
+
+    def _change_phrase(self, new: str) -> dict:
+        """A new go-phrase needs the current one said first — like changing
+        a password."""
+        current = self.cfg.get("confirm_phrase")
+        if why := guard.phrase_problem(new, current):
+            return {"ok": False, "error": why}
+        if current and (wait := self._tries.locked_for()):
+            return self._locked_out(wait)
+
+        def run():
+            self.cfg["confirm_phrase"] = new
+            config.save(self.cfg)
+            return {"ok": True, "note": "new go-phrase saved"}
+        if not self.cfg.get("confirm_phrase"):
+            return run()
+        token = object()
+        with self._pending_lock:
+            self._pending = {"name": "change_go_phrase", "args": {}, "token": token,
+                             "summary": "change the go-phrase", "run": run,
+                             "armed": False, "heard": False}
+        threading.Timer(PHRASE_WAIT, self._phrase_timeout, args=(token,)).start()
+        self._push_live({"type": "notice", "text": "say your current go-phrase"})
+        return {"ok": False, "status": "needs_go_phrase",
+                "summary": "change the go-phrase",
+                "next": ("Ask the owner to say their CURRENT go-phrase to "
+                         "authorise the change. Then wait for the [Oziel] message.")}
+
+    def _check_phrase(self, evt: dict) -> None:
+        """Watches the owner's words while a risky action waits. Accepts the
+        moment the phrase shows up in what they said; refuses when they
+        spoke a whole turn after being asked without it."""
+        kind = evt.get("type")
+        with self._pending_lock:
+            p = self._pending
+            if not p:
+                return
+            if kind == "you":
+                if phrase_heard(evt.get("text", ""), self.cfg.get("confirm_phrase") or ""):
+                    self._pending = None
+                    verdict = "yes"
+                elif p["armed"]:
+                    p["heard"] = True
+                    return
+                else:
+                    return
+            elif kind == "turn":
+                if not p["armed"]:
+                    p["armed"] = True     # the asking turn is over
+                    return
+                if not p["heard"]:
+                    return
+                self._pending = None
+                verdict = "no"
+            elif kind == "sleep":
+                self._pending = None
+                return
+            else:
+                return
+        threading.Thread(target=self._resolve, args=(p, verdict), daemon=True).start()
+
+    def _resolve(self, p: dict, verdict: str) -> None:
+        live = self._live
+        if verdict == "yes":
+            self._tries.right()
+            res = p["run"]()
+            self._push_live({"type": "notice", "text": "go-phrase ✓"})
+            msg = (f"[Oziel] The go-phrase matched. Result of {p['summary']}: "
+                   f"{json.dumps(res)[:1200]}. Tell the owner in a few words.")
+        elif self._tries.wrong():
+            self._push_live({"type": "notice", "text": "locked for 5 minutes"})
+            msg = (f"[Oziel] Wrong go-phrase again — {p['summary']} is cancelled "
+                   f"and go-phrase actions are locked for "
+                   f"{guard.LOCKOUT // 60} minutes after {guard.MAX_TRIES} wrong "
+                   "tries. Tell the owner briefly.")
+        else:
+            self._push_live({"type": "notice", "text": "go-phrase didn't match"})
+            msg = (f"[Oziel] That wasn't the go-phrase, so nothing happened: "
+                   f"{p['summary']} is cancelled. Tell the owner briefly; they "
+                   "can ask again.")
+        if live:
+            live.send_text(msg)
+
+    def _phrase_timeout(self, token) -> None:
+        with self._pending_lock:
+            p = self._pending
+            if not p or p["token"] is not token:
+                return
+            self._pending = None
+        self._push_live({"type": "notice", "text": "go-phrase timed out"})
+        if self._live:
+            self._live.send_text(f"[Oziel] No go-phrase came, so {p['summary']} "
+                                 "is cancelled. Tell the owner in a few words.")
+
+    def _timer_rang(self, label: str) -> None:
+        self._push_live({"type": "notice", "text": f"⏰ {label}"})
+        if self._live and self._live.running:
+            self._live.send_text(f"[Oziel] The timer '{label}' just went off. "
+                                 "Tell the owner.")
+
     def _on_wake_heard(self) -> None:
+        self._to_front()
         self._push_live({"type": "wake"})
+
+    def _to_front(self) -> None:
+        """Wake brings the window forward, even over a full-screen app."""
+        import os
+        import win32con
+        import win32gui
+        import win32process
+        me = os.getpid()
+        found = []
+
+        def cb(hwnd, _):
+            if (win32gui.IsWindowVisible(hwnd) and win32gui.GetWindowText(hwnd) == "Oziel"
+                    and win32process.GetWindowThreadProcessId(hwnd)[1] == me):
+                found.append(hwnd)
+            return True
+        win32gui.EnumWindows(cb, None)
+        for hwnd in found[:1]:
+            if win32gui.IsIconic(hwnd):
+                win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
+            # topmost for a blink, then back: lifts it over everything
+            # without pinning it there
+            flags = win32con.SWP_NOMOVE | win32con.SWP_NOSIZE
+            win32gui.SetWindowPos(hwnd, win32con.HWND_TOPMOST, 0, 0, 0, 0, flags)
+            win32gui.SetWindowPos(hwnd, win32con.HWND_NOTOPMOST, 0, 0, 0, 0, flags)
+            hands._focus(hwnd)
 
     def _learn_wake(self) -> dict:
         """Three chimes, three takes of "Oziel", recorded here on the laptop —
@@ -358,6 +644,27 @@ class Api:
         threading.Thread(target=_later, daemon=True).start()
 
     def _on_tool(self, name: str, args: dict) -> dict:
+        if name in hands.NAMES:
+            return self._hand(name, args)
+        if name == "change_go_phrase":
+            return self._change_phrase(str(args.get("new_phrase", "")).strip())
+        if name == "set_verbosity":
+            level = args.get("level")
+            if level not in ("brief", "chatty"):
+                return {"ok": False, "error": f"unknown level {level!r}"}
+            self.set_verbosity(level)
+            self._next_kickoff = "Your reply style just changed. Say 'Done.' in that style."
+            self._restart_live_soon()
+            return {"ok": True, "note": "reconnecting with the new style"}
+        if name == "set_audio_mode":
+            mode = args.get("mode")
+            if mode not in ("earbuds", "speakers"):
+                return {"ok": False, "error": f"unknown mode {mode!r}"}
+            self.cfg["echo_guard"] = mode == "speakers"
+            config.save(self.cfg)
+            self._next_kickoff = f"You're now in {mode} mode. Say 'Done.'"
+            self._restart_live_soon()
+            return {"ok": True, "note": "reconnecting in the new mode"}
         if name == "sleep":
             if self._live:
                 self._live.sleep_after_turn()
@@ -382,14 +689,20 @@ class Api:
             config.save(self.cfg)
             self._push_live({"type": "setup", "step": "voice"})
             if switching:
+                if self.cfg["setup_complete"]:
+                    self._next_kickoff = (f"You just switched to the {voice} voice. "
+                                          "Say a few words in it and ask if it's a keeper.")
                 self._restart_live_soon()
                 return {"ok": True, "note": "switching now — the session will "
                         "reconnect in the new voice"}
             return {"ok": True, "note": "keeping this voice"}
         if name == "save_phrase":
             phrase = str(args.get("phrase", "")).strip()
-            if not phrase:
-                return {"ok": False, "error": "empty phrase"}
+            if why := guard.phrase_problem(phrase):
+                return {"ok": False, "error": why}
+            if self.cfg.get("confirm_phrase"):
+                return {"ok": False, "error": "a go-phrase is already saved — "
+                        "changing it needs change_go_phrase"}
             self.cfg["confirm_phrase"] = phrase
             config.save(self.cfg)
             self._push_live({"type": "setup", "step": "phrase"})
@@ -463,8 +776,48 @@ class Api:
             self._restart_live_soon()
         return {"ok": True}
 
+    def _prove_owner(self, reason: str) -> dict | None:
+        """Windows Hello before anything that would wipe the go-phrase —
+        otherwise anyone at the keyboard could clear it and set their own.
+        None = go ahead; otherwise the refusal for the UI."""
+        if not self.cfg.get("confirm_phrase"):
+            return None
+        ok = guard.windows_hello(reason)
+        if ok:
+            return None
+        if ok is None:
+            return {"ok": False, "error": "Windows Hello isn't set up — add a PIN "
+                    "in Settings > Accounts > Sign-in options first"}
+        return {"ok": False, "error": "not verified — go-phrase kept"}
+
+    def set_phrase(self, new: str, again: str) -> dict:
+        """The settings box: type the new go-phrase twice, then Windows Hello.
+        Works whether or not one is set, and if the old one is forgotten —
+        the PIN or fingerprint is the proof, not the old phrase."""
+        new, again = " ".join((new or "").split()), " ".join((again or "").split())
+        if new.lower() != again.lower():
+            return {"ok": False, "error": "those two don't match — type it again"}
+        if why := guard.phrase_problem(new, self.cfg.get("confirm_phrase")):
+            return {"ok": False, "error": why}
+        ok = guard.windows_hello("Oziel: confirm it's you to set your go-phrase")
+        if ok is False:
+            return {"ok": False, "error": "not verified — go-phrase unchanged"}
+        if ok is None and self.cfg.get("confirm_phrase"):
+            return {"ok": False, "error": "Windows Hello isn't set up — add a PIN in "
+                    "Settings > Accounts > Sign-in options, or say "
+                    "“change my go-phrase” and give the current one"}
+        self.cfg["confirm_phrase"] = new
+        config.save(self.cfg)
+        self._tries.right()
+        with self._pending_lock:
+            self._pending = None
+        return {"ok": True}
+
     def reset_setup(self) -> dict:
-        """Wipe everything and start over — powers the Reset button in settings."""
+        """Wipe everything and start over — powers the Reset button in settings.
+        That wipes the go-phrase too, so it needs Windows Hello first."""
+        if refused := self._prove_owner("Oziel: confirm it's you to reset Oziel"):
+            return refused
         if self._live:
             self._live.stop()
         self._wake.stop()

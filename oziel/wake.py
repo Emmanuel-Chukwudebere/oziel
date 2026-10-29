@@ -7,6 +7,11 @@ to the owner's voice saying its name, not just the name. Matching the
 word's shape over time — three windows in order, not one snapshot — is what
 keeps near-rhymes like "Ezekiel" out.
 
+Two stages: the word match here, then — when the owner has a voiceprint
+(voiceprint.py) — a speaker check on the same second of audio. The word
+bar can then sit low enough for the owner's everyday voice, across the
+room and off-mic, because the voice check is what keeps others out.
+
 It listens only while Oziel sleeps: the live socket is closed then, and no
 audio leaves the laptop until the word is heard.
 """
@@ -29,10 +34,16 @@ HOP = 1_280              # 80ms per detector step = 8 mel frames
 OVERLAP = 480            # extra samples so each hop's mel frames line up
 WIN = 76                 # mel frames per embedding (~0.76s)
 OFFSETS = (-10, 0, 10)   # the word's start, middle, end, in mel frames
-# the templates are the owner's own takes, so the score carries who said it
-# as well as what: SAPI test — enrolled voice 0.965-0.993, a different voice
-# saying "Oziel" 0.930-0.939, closest rhyme ("Ezekiel") 0.888
-THRESHOLD = 0.95
+# word match. SAPI test: enrolled voice 0.965-0.993, a different voice
+# 0.930-0.939, closest rhyme ("Ezekiel") 0.888 — but the owner's real voice
+# off-mic scored under 0.95, so with a voiceprint the bar drops and the
+# voice check does the gatekeeping
+THRESHOLD = 0.935         # the word alone. Owner's real wakes (a morning's
+                          # log): burst bests 0.922-0.972, 14 of 16 over this
+WORD_THRESHOLD = 0.90     # where listening starts; the voice can carry 0.90+
+# voiceprint check. SAPI test: same voice 0.54-0.71, other voice 0.09-0.18
+VOICE_THRESHOLD = 0.38
+ADAPT_MAX = 5             # recent successful wakes kept as extra templates
 SPEECH_RMS = 0.012 * 32768
 COOLDOWN = 2.0           # seconds deaf after a hit
 
@@ -112,7 +123,10 @@ def enroll(takes: list[np.ndarray]) -> tuple[bool, str]:
                        "try again, the same word each time")
     config.CONFIG_DIR.mkdir(parents=True, exist_ok=True)
     np.save(TEMPLATES, np.array(seqs))
-    return True, f"learned (takes agree at {worst:.2f})"
+    from oziel import voiceprint
+    vp = voiceprint.enroll(takes)
+    return True, (f"learned (takes agree at {worst:.2f})"
+                  + ("; voiceprint saved" if vp else "; takes too short for a voiceprint"))
 
 
 def enrolled() -> bool:
@@ -135,8 +149,12 @@ class Detector:
         self.loud_until = -1                   # keep embedding until this frame
         self.deaf_until = 0.0
         self.best = 0.0                        # highest score seen (diagnostics)
+        self.burst_best = 0.0                  # best score in the current burst
+        self.recent = np.zeros(0, np.int16)    # last ~2.4s, for the voice check
+        self.last_seq: np.ndarray | None = None  # best-matching moment of the burst
 
     def feed(self, pcm: np.ndarray) -> bool:
+        self.recent = np.concatenate([self.recent, pcm])[-int(2.4 * RATE):]
         self.audio = np.concatenate([self.audio, pcm])
         hit = False
         while len(self.audio) >= HOP + OVERLAP:
@@ -154,6 +172,10 @@ class Detector:
             self.loud_until = self.frames + WIN
         if self.frames > self.loud_until:
             self.emb.clear()                   # quiet room: no model calls
+            if self.burst_best:
+                if self.burst_best > 0.8:
+                    print(f"[wake] burst best {self.burst_best:.3f} (bar {self.threshold})")
+                self.burst_best = 0.0
             return False
         base = self.frames - len(self.mel)     # absolute index of self.mel[0]
         ends = [e for e in range(start + 1, self.frames + 1)
@@ -173,6 +195,9 @@ class Detector:
                 continue
             score = max(_match(np.array(seq), T) for T in self.T)
             self.best = max(self.best, score)
+            if score > self.burst_best:
+                self.burst_best = score
+                self.last_seq = np.array(seq)
             if score >= self.threshold and time.monotonic() > self.deaf_until:
                 self.deaf_until = time.monotonic() + COOLDOWN
                 hit = True
@@ -207,14 +232,55 @@ class WakeListener:
         return self._thread is not None and self._thread.is_alive()
 
     def _run(self):
-        det = Detector(np.load(TEMPLATES))
+        from oziel import voiceprint   # heavy model: load only when listening
+        vp = voiceprint.Voiceprint.load()
+        det = Detector(np.load(TEMPLATES), WORD_THRESHOLD)
         heard = False
+        print(f"[wake] listening for your name (voiceprint {'on' if vp else 'off'})")
         with sd.RawInputStream(samplerate=RATE, channels=1, dtype="int16",
                                blocksize=HOP) as mic:
             while not self._stop.is_set():
                 data, _ = mic.read(HOP)
-                if det.feed(np.frombuffer(bytes(data), np.int16)):
+                if not det.feed(np.frombuffer(bytes(data), np.int16)):
+                    continue
+                # the bar is crossed mid-word; hear the rest before judging,
+                # so both checks see all of "Oziel"
+                word, seq = det.burst_best, det.last_seq
+                for _ in range(8):                      # up to ~0.64 s
+                    data, _ = mic.read(HOP)
+                    det.feed(np.frombuffer(bytes(data), np.int16))
+                    if det.burst_best > word:
+                        word, seq = det.burst_best, det.last_seq
+                    if det.burst_best == 0:             # the burst ended
+                        break
+                v = vp.score(det.recent) if vp else None
+                ok = accept(word, v)
+                print(f"[wake] word {word:.3f}, voice "
+                      f"{'-' if v is None else f'{v:.2f}'} -> "
+                      f"{'awake' if ok else 'not you?'}")
+                if ok:
                     heard = True
+                    _remember(seq)
                     break
         if heard:  # mic closed first, so the live session can take it
             self._on_wake()
+
+
+def accept(word: float, voice: float | None) -> bool:
+    """Two ways in: the owner's voice on a good-enough word, or a word so
+    close to the owner's takes that it's them even if the voice check
+    couldn't tell (too short, a cold, a new room). Waking only opens a
+    conversation — risky actions still need the go-phrase."""
+    if voice is not None and voice >= VOICE_THRESHOLD:
+        return True
+    return word >= THRESHOLD
+
+
+def _remember(seq: np.ndarray | None):
+    """A verified wake teaches the word detector how the owner sounds from
+    where they actually sit: keep the enrolled takes plus the latest few."""
+    if seq is None or not TEMPLATES.exists():
+        return
+    T = np.load(TEMPLATES)
+    base, extra = T[:3], list(T[3:])[-(ADAPT_MAX - 1):]
+    np.save(TEMPLATES, np.array([*base, *extra, seq]))

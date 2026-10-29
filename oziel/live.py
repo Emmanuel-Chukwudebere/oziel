@@ -105,7 +105,7 @@ class LiveSession:
                  echo_guard: bool = False, model: str = MODEL,
                  voice: str | None = None, tools: list | None = None,
                  on_tool=None, kickoff: str | None = None,
-                 idle_sleep: float | None = None):
+                 idle_sleep: float | None = None, on_speech=None):
         self._key = api_key
         self._system = system
         self._emit = on_event
@@ -115,6 +115,7 @@ class LiveSession:
         self._tools = tools          # functionDeclarations, or None
         self._on_tool = on_tool      # callable(name, args) -> dict, any thread
         self._kickoff = kickoff      # hidden first turn so Oziel speaks first
+        self._on_speech = on_speech  # callable(pcm bytes): the gated mic audio
         self._stop_req = threading.Event()
         self._muted = threading.Event()
         self._thread: threading.Thread | None = None
@@ -123,6 +124,21 @@ class LiveSession:
         self._idle_sleep = idle_sleep  # seconds of quiet before Oziel sleeps
         self._sleep_req = threading.Event()  # finish this turn, then sleep
         self._player: _Player | None = None
+        self._loop = None  # the session's asyncio loop, once connected
+        self._ws = None
+
+    def send_text(self, text: str) -> bool:
+        """Any thread: slip a text turn into the conversation (tool results
+        that land later, like a checked go-phrase or a timer)."""
+        loop, ws = self._loop, self._ws
+        if not (loop and ws and self.running):
+            return False
+        msg = json.dumps({"clientContent": {
+            "turns": [{"role": "user", "parts": [{"text": text}]}],
+            "turnComplete": True,
+        }})
+        asyncio.run_coroutine_threadsafe(ws.send(msg), loop)
+        return True
 
     def sleep_after_turn(self):
         """Voice mute: let Oziel finish its short goodbye, then close."""
@@ -234,6 +250,7 @@ class LiveSession:
                 raise RuntimeError(f"setup rejected: {json.dumps(first)[:200]}")
             player.stream.start()
             mic.start()
+            self._loop, self._ws = loop, ws
             self._emit({"type": "state", "value": "listening"})
             if self._kickoff:
                 await ws.send(json.dumps({"clientContent": {
@@ -289,6 +306,8 @@ class LiveSession:
                             pre.append(c)
                     if out:
                         last_active = loop.time()
+                        if self._on_speech:
+                            self._on_speech(b"".join(out))
                         a, f0 = voice_frame(np.frombuffer(out[-1], np.int16), IN_RATE)
                         self._emit({"type": "voice", "who": "you", "a": a, "f": f0})
                         await send({"audio": {
