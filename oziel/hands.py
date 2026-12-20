@@ -37,7 +37,7 @@ import win32process
 from pycaw.pycaw import AudioUtilities
 from win32com.shell import shell, shellcon
 
-from oziel import config, keys, touch
+from oziel import config, eyes, keys, touch
 
 BIG_MOVE = 20  # moving more files than this needs the go-phrase
 APPS_CACHE = config.CONFIG_DIR / "apps.json"
@@ -152,10 +152,11 @@ _SAFE_WINGET = re.compile(r"^winget\s+(search|list|show|--version)\b", re.I)
 
 
 def _read_only(command: str) -> bool:
-    if re.search(r"[>`$@{}]|&&|\|\||\binvoke-|\biex\b|-encodedcommand|start-process"
-                 r"|\bset-|\bremove-|\bnew-|\bstop-|\bcopy-|\bmove-|\brename-", command, re.I):
+    if re.search(r"[>`$@{}\n\r]|&&|\|\||\binvoke-|\biex\b|-encodedcommand|start-process"
+                 r"|\bset-|\bremove-|\bnew-|\bstop-|\bcopy-|\bmove-|\brename-"
+                 r"|\bformat-volume\b", command, re.I):
         return False
-    for seg in re.split(r"[|;]", command):
+    for seg in re.split(r"[|;\n\r]", command):
         seg = seg.strip()
         if not seg:
             continue
@@ -608,6 +609,37 @@ class Hands:
         return {"ok": True, "window": title, "fields": fields[:20],
                 "clickable": clicks[:50], "more": len(clicks) > 50}
 
+    def do_look(self, question: str = "What is on the screen?",
+               into: str = "", **_):
+        """Take a screenshot and ask Gemini what it sees."""
+        hwnd = None
+        title = "the screen"
+        if into:
+            hwnd, title = self._target(into)
+        jpeg, w, h = eyes.screenshot(hwnd)
+        kb = len(jpeg) / 1024
+        # the API key comes from env or config — never from the model
+        key = self._gemini_key()
+        if not key:
+            return {"ok": False, "error": "no Gemini key for vision"}
+        desc = eyes.describe(jpeg, question, key)
+        return {"ok": True, "window": title, "size_kb": round(kb),
+                "description": desc[:2000]}
+
+    # needs the key without going through the Api class
+    @staticmethod
+    def _gemini_key():
+        pass  # originally imported GeminiProvider here; only the key is needed
+        key = config.load().get("gemini_api_key")
+        if key:
+            return key
+        env = Path(__file__).resolve().parents[1] / ".env"
+        if env.exists():
+            for line in env.read_text(encoding="utf-8").splitlines():
+                if line.startswith("GEMINI_API_KEY=") and line.split("=", 1)[1].strip():
+                    return line.split("=", 1)[1].strip()
+        return None
+
     def do_click(self, into: str, target: str, confirmed=False, can_confirm=False, **_):
         """Press a button, link, tab or menu item by its name."""
         hwnd, title = self._target(into)
@@ -798,7 +830,12 @@ class Hands:
                 "newest_first": [p.name + ("/" if p.is_dir() else "") for p in items[:25]]}
 
     def do_make_folder(self, where: str, name: str, **_):
-        target = resolve(where) / name
+        if ".." in name or "/" in name or "\\" in name:
+            raise ValueError("folder names can't contain paths — just the name")
+        target = (resolve(where) / name).resolve()
+        # re-check containment: the resolved path must still be under HOME
+        if not str(target).startswith(str(HOME)):
+            raise ValueError(f"that would land outside your profile: {target}")
         if target.exists():
             return {"ok": True, "note": "already exists", "path": str(target)}
         target.mkdir(parents=True)
@@ -965,6 +1002,16 @@ TOOLS = [
     {"name": "system", "description": "Lock the laptop, or show the desktop.",
      "parameters": {"type": "OBJECT", "properties": {"action": {
          "type": "STRING", "enum": ["lock", "show_desktop"]}}, "required": ["action"]}},
+    {"name": "look",
+     "description": (
+         "Look at the screen or a specific window. Returns a text description "
+         "of what's visible — use when you need to see something that "
+         "buttons and fields can't tell you (a chart, an image, a layout, "
+         "what colour something is). About 100 KB per look on cellular."),
+     "parameters": {"type": "OBJECT", "properties": {
+         "question": _s("what to look for, e.g. 'what is on the screen', "
+                        "'read the chart', 'what colour is the button'"),
+         "into": _s("a window name to look at; omit for the whole screen")}}},
     {"name": "open_app",
      "description": "Open an installed app by name; waits for its window and "
                     "brings it to the front. verified=true means the window appeared.",

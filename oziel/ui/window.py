@@ -21,7 +21,7 @@ from pathlib import Path
 import webview
 import winsound
 
-from oziel import audio, config, guard, hands, voiceprint, wake
+from oziel import audio, config, guard, hands, memory, usage, voiceprint, wake
 from oziel.live import LiveSession
 from oziel.providers.gemini import GeminiProvider
 
@@ -192,6 +192,9 @@ class Api:
         self._speech = bytearray()
         self._adapts = 0
         self._voice_verified = False
+        self._meter = usage.Meter(self.cfg)
+        self._transcript = []           # [(who, text), ...] for memory
+        self._tray = None               # pystray.Icon, set in run()
         # live events -> UI on a dedicated thread. evaluate_js is a blocking
         # round-trip into WebView2 (tens of ms); calling it from the live
         # session's asyncio loop stalled the mic uploader and dropped audio.
@@ -214,6 +217,7 @@ class Api:
             "wake_enrolled": wake.enrolled(),
             # this session's mic uplink — for the usage sheet
             "uplink_mb": round(self._live.sent_bytes / 1e6, 2) if self._live else 0.0,
+            "usage": self._meter.summary(),
         }
 
     # ---- key ----
@@ -278,8 +282,11 @@ class Api:
                 "only what's verified ('Typed it — it's in Notepad.'). If "
                 "verified is false or ok is false, say plainly what didn't "
                 "happen; never claim success you can't see. Summarise results; "
-                "never read long output aloud. You can't see the screen as an "
-                "image — you read its buttons, fields and text. "
+                "never read long output aloud. You can see the screen: call "
+                "look to see what's there — a chart, an image, a layout, "
+                "anything the buttons and fields can't tell you. It costs "
+                "about 100 KB, so don't call it every turn, only when you "
+                "need to see. "
                 "Go-phrase: when a tool returns needs_go_phrase, say in a few "
                 "words what you're about to do and ask the owner for their "
                 "go-phrase. You don't know it and must never say, guess or "
@@ -292,8 +299,14 @@ class Api:
                 "they set a go-phrase. "
                 "When they tell you to mute, sleep or stop listening, call "
                 "sleep. You wake when they say your name. If you mishear your "
-                "name often, offer to relearn it with learn_wake_word."
+                "name often, offer to relearn it with learn_wake_word.\n"
+                "Multi-step: you can call several tools in one turn to "
+                "get a job done — open an app, then type into it, then "
+                "click send. Plan ahead and chain them."
             )
+            mem = memory.prompt_block()
+            if mem:
+                system = system + "\n" + mem
             return system, AWAKE_TOOLS, None
         voices = "; ".join(f"{v} ({d})" for v, d in VOICES.items())
         done = []
@@ -375,6 +388,12 @@ class Api:
         self._live.start()
         return {"ok": True}
 
+    def _sync_meter(self):
+        """Pull byte counts from the live session into the meter."""
+        if self._live:
+            self._meter.session_up = self._live.sent_bytes
+            self._meter.session_down = self._live.recv_bytes
+
     def stop_live(self) -> dict:
         self._wake.stop()
         if self._live:
@@ -423,6 +442,11 @@ class Api:
             self._check_phrase(evt)
         if evt.get("type") == "turn" and self._voice_verified:
             self._learn_voice()
+        # transcript for memory
+        if evt.get("type") == "you" and evt.get("text"):
+            self._transcript.append(("you", evt["text"]))
+        elif evt.get("type") == "oziel" and evt.get("text"):
+            self._transcript.append(("oziel", evt["text"]))
         if (evt.get("type") == "you" and self._live
                 and SLEEP_WORDS.search(evt.get("text", ""))):
             self._live.sleep_after_turn()  # after Oziel's reply, however short
@@ -433,6 +457,9 @@ class Api:
             def _handoff(live=self._live):
                 if live:
                     live.join(3.0)
+                self._save_memory()
+                self._sync_meter()
+                self._meter.flush()
                 self._wake.start()
             threading.Thread(target=_handoff, daemon=True).start()
         self._push_live(evt)
@@ -561,6 +588,20 @@ class Api:
             self._live.send_text(f"[Oziel] No go-phrase came, so {p['summary']} "
                                  "is cancelled. Tell the owner in a few words.")
 
+    def _save_memory(self):
+        """Compress the conversation and save it for next time."""
+        if not self._transcript:
+            return
+        text = "\n".join(f"{who}: {t}" for who, t in self._transcript[-40:])
+        self._transcript.clear()
+        key = self._gemini_key()
+        if not key:
+            return
+        summary = memory.summarise_transcript(text, key)
+        if summary:
+            memory.add(summary)
+            print(f"[memory] saved: {summary[:80]}…")
+
     def _timer_rang(self, label: str) -> None:
         self._push_live({"type": "notice", "text": f"⏰ {label}"})
         if self._live and self._live.running:
@@ -568,7 +609,7 @@ class Api:
                                  "Tell the owner.")
 
     def _on_wake_heard(self) -> None:
-        self._to_front()
+        self._show_window()
         self._push_live({"type": "wake"})
 
     def _to_front(self) -> None:
@@ -625,7 +666,12 @@ class Api:
         if self._live:
             self._live.stop()
             self._live.join(3.0)
+        self._save_memory()
+        self._sync_meter()
+        self._meter.flush()
         self._wake.stop()
+        if self._tray:
+            self._tray.stop()
         self._ui_q.put(None)
 
     def set_muted(self, muted: bool) -> dict:
@@ -813,6 +859,33 @@ class Api:
             self._pending = None
         return {"ok": True}
 
+    def minimize_to_tray(self) -> dict:
+        """JS calls this on sleep — hide the window, tray icon stays."""
+        self._hide_window()
+        return {"ok": True}
+
+    def get_usage(self) -> dict:
+        self._sync_meter()
+        return self._meter.summary()
+
+    def _show_window(self):
+        """Bring the window forward (wake or tray click)."""
+        if self._window:
+            try:
+                self._window.show()
+                self._window.restore()
+            except Exception:
+                pass
+        self._to_front()
+
+    def _hide_window(self):
+        """Minimize to tray on sleep."""
+        if self._window:
+            try:
+                self._window.hide()
+            except Exception:
+                pass
+
     def reset_setup(self) -> dict:
         """Wipe everything and start over — powers the Reset button in settings.
         That wipes the go-phrase too, so it needs Windows Hello first."""
@@ -843,6 +916,35 @@ def _fit_client(window):
         window.resize(800 + (800 - w), 600 + (600 - h))
 
 
+def _make_tray_icon(api):
+    """System tray icon — Oziel lives here when asleep."""
+    try:
+        import pystray
+        from PIL import Image as PILImage
+    except ImportError:
+        return None
+    # 32×32 amber dot on dark background
+    img = PILImage.new("RGB", (32, 32), "#101010")
+    for x in range(10, 22):
+        for y in range(10, 22):
+            if (x - 16) ** 2 + (y - 16) ** 2 <= 36:
+                img.putpixel((x, y), (212, 162, 78))
+
+    def on_show(icon, item):
+        api._show_window()
+
+    def on_quit(icon, item):
+        icon.stop()
+        if api._window:
+            api._window.destroy()
+
+    menu = pystray.Menu(
+        pystray.MenuItem("Show Oziel", on_show, default=True),
+        pystray.MenuItem("Quit", on_quit),
+    )
+    return pystray.Icon("Oziel", img, "Oziel", menu)
+
+
 def run():
     api = Api()
     api._window = webview.create_window(
@@ -856,6 +958,13 @@ def run():
     )
     api._window.events.loaded += lambda: _fit_client(api._window)
     api._window.events.closed += api.shutdown
+
+    # tray icon: runs in its own thread, survives window hide/show
+    tray = _make_tray_icon(api)
+    if tray:
+        api._tray = tray
+        threading.Thread(target=tray.run, daemon=True).start()
+
     api._ui_pump.start()
     webview.start()
     api.shutdown()  # belt and braces if the closed event never fired

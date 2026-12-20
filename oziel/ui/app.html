@@ -161,6 +161,11 @@
   .opt.note { cursor: default; border-style: dashed; }
   .opt.note:hover { border-color: var(--hair); color: rgba(253,253,253,0.72); }
   .opt.danger:hover { border-color: var(--err); color: var(--err); }
+  .usage-badge {
+    font-family: var(--sans); font-size: 10px; letter-spacing: 0.04em;
+    color: var(--dim); margin-right: auto; padding-left: 8px;
+    cursor: default; user-select: none;
+  }
 </style>
 </head>
 <body>
@@ -169,6 +174,7 @@
 <div class="screen" id="home">
   <div class="hdr">
     <span class="title">Oziel</span>
+    <span id="usageBadge" class="usage-badge"></span>
     <button class="iconbtn" id="gear" title="Settings">
       <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor"
            stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
@@ -216,6 +222,9 @@
         <input class="pin" id="phraseAgain" type="password" spellcheck="false" placeholder="type it again">
         <button class="opt" id="setPhrase">Save with Windows Hello</button></div>
       <span id="phraseMsg">Two or more words you’d never say by accident. Your PIN or fingerprint confirms it’s you — this also works if you’ve forgotten the old one.</span>
+    </div>
+    <div class="row"><span class="rlabel">Usage</span>
+      <div class="opts"><span class="opt note" id="usageDetail">loading…</span></div>
     </div>
     <div class="row"><span class="rlabel">Start over</span>
       <div class="opts"><button class="opt danger" id="resetSetup">Reset setup — relive the first run</button></div>
@@ -502,6 +511,7 @@ function livePills() {
 function asleep(canWake) {
   liveOn = false;
   orb("asleep");
+  try { api().minimize_to_tray(); } catch(e) {}
   stat(canWake ? "asleep \u00b7 say \u201cOziel\u201d" : "asleep \u00b7 tap wake");
   lines("", canWake ? "Say my name when you need me." : "Tap wake when you need me.", true);
   pills([["Wake", () => { fails = 0; goLive("wake"); }], ["End", () => endLive()]]);
@@ -538,6 +548,7 @@ async function endLive() {
 
 window.liveEvent = e => {
   if (e.type === "wake") { fails = 0; goLive("wake"); return; }
+  if (e.type === "usage") { updateUsage(e); return; }
   if (e.type === "setup") {
     const said = { name: "name saved", voice: "voice set", phrase: "go-phrase set",
                    wake: "wake word learned", done: "setup complete" }[e.step];
@@ -561,6 +572,7 @@ window.liveEvent = e => {
   else if (e.type === "turn") {
     if (liveYou || liveOz) { lastYou = liveYou; lastOz = liveOz; }
     liveYou = liveOz = ""; renderLive();
+    api().get_usage().then(updateUsage);
   } else if (e.type === "interrupted") { impulse(1.1); }
   else if (e.type === "notice") { flash(e.text, 2600); }
   else if (e.type === "error") { liveOn = false; showFailed(e.text); }
@@ -583,6 +595,20 @@ function opt(box, label, sub, on, fn) {
   b.onclick = fn;
   box.appendChild(b);
 }
+function updateUsage(u) {
+  if (!u) return;
+  const badge = $("usageBadge");
+  if (u.session_minutes > 0) {
+    badge.textContent = u.session_minutes + " min · " +
+      (u.session_total_mb < 1 ? Math.round(u.session_total_mb * 1000) + " KB"
+       : u.session_total_mb.toFixed(1) + " MB");
+  } else { badge.textContent = ""; }
+  const d = $("usageDetail");
+  if (d) d.textContent =
+    "This session: " + u.session_minutes + " min, " +
+    u.session_total_mb + " MB" +
+    (u.month_cost_usd > 0 ? " · This month: ~$" + u.month_cost_usd.toFixed(2) : " · Free tier");
+}
 async function openSettings() {
   const s = await api().get_state();
   const v = $("setVoice"); v.innerHTML = "";
@@ -602,6 +628,7 @@ async function openSettings() {
     opt(ec, label, sub, !!s.echo_guard === guard,
         async () => { await api().set_echo_guard(guard); openSettings(); });
   }
+  if (s.usage) updateUsage(s.usage);
   $("settings").classList.add("open");
 }
 $("gear").onclick = openSettings;

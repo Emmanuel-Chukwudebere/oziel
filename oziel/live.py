@@ -121,6 +121,7 @@ class LiveSession:
         self._thread: threading.Thread | None = None
         self.dropped = 0  # mic chunks discarded because upload stalled
         self.sent_bytes = 0  # uplink payload, for the usage meter
+        self.recv_bytes = 0  # downlink audio bytes
         self._idle_sleep = idle_sleep  # seconds of quiet before Oziel sleeps
         self._sleep_req = threading.Event()  # finish this turn, then sleep
         self._player: _Player | None = None
@@ -334,7 +335,9 @@ class LiveSession:
                     for part in (sc.get("modelTurn") or {}).get("parts", []):
                         data = (part.get("inlineData") or {}).get("data")
                         if data:
-                            player.feed(base64.b64decode(data))
+                            pcm = base64.b64decode(data)
+                            self.recv_bytes += len(pcm)
+                            player.feed(pcm)
                             if not speaking:
                                 speaking = True
                                 self._emit({"type": "state", "value": "speaking"})
