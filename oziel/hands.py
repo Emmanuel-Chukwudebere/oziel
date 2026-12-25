@@ -728,20 +728,52 @@ class Hands:
                 if not got and _front() == hwnd:
                     got = touch.value(touch.focused(u))
             if got is None:
+                # Auto-vision fallback when an app (e.g. Windows Terminal, canvas)
+                # doesn't expose its text over UI Automation.
+                key = self._gemini_key()
+                if key:
+                    img, _rect = eyes.capture_image(hwnd=hwnd)
+                    jpeg = eyes._compress(img, mode="sharp")
+                    prompt = (
+                        f"Read and transcribe the visible text in {title!r}"
+                        + (f" focusing on the {field!r} field" if field else "")
+                        + ". Return the key text concisely (especially errors, commands, or status)."
+                    )
+                    desc = eyes.describe(jpeg, prompt, key)
+                    return {
+                        "ok": True,
+                        "window": title,
+                        "source": "vision",
+                        "text": desc[:3000],
+                    }
                 return {"ok": False, "error": f"{title!r} doesn't share its text"}
-            return {"ok": True, "window": title, "text": got[-3000:],
-                    "cut": len(got) > 3000}
+            return {"ok": True, "window": title, "source": "uia",
+                    "text": got[-3000:], "cut": len(got) > 3000}
 
     def do_list_controls(self, into: str, **_):
-        """The named buttons, links and fields in a window — to know what can
-        be clicked or typed into."""
+        """The named buttons, links and fields in a window — with automatic
+        vision fallback when UIA finds too little to navigate."""
         hwnd, title = self._target(into)
         with _com():
             u = touch.uia()
             fields = [f"{n} ({k})" for _e, k, n in touch.controls(u, hwnd, touch.FIELDS) if n]
             clicks = [f"{n} ({k})" for _e, k, n in touch.controls(u, hwnd, touch.CLICKABLE) if n]
-        return {"ok": True, "window": title, "fields": fields[:20],
-                "clickable": clicks[:50], "more": len(clicks) > 50}
+        res = {"ok": True, "window": title, "source": "uia",
+               "fields": fields[:20], "clickable": clicks[:50], "more": len(clicks) > 50}
+        if not fields and len(clicks) < 3:
+            key = self._gemini_key()
+            if key:
+                img, _rect = eyes.capture_image(hwnd=hwnd)
+                jpeg = eyes._compress(img, mode="sharp")
+                desc = eyes.describe(
+                    jpeg,
+                    f"List the visible clickable buttons, tabs, and text fields in {title!r} "
+                    "so an assistant knows where to click or type.",
+                    key,
+                )
+                res["source"] = "vision"
+                res["visual_summary"] = desc[:1500]
+        return res
 
     def do_look(self, question: str = "What is on the screen?",
                into: str = "", mode: str = "sharp", monitor: str = "primary",
@@ -971,7 +1003,14 @@ class Hands:
             tool = str(raw.get("tool") or "").strip()
             if not tool or tool == "run_chain":
                 raise ValueError(f"invalid step tool {tool!r}")
-            args = raw.get("args") or {}
+            args = raw.get("args")
+            if args is None and raw.get("args_json"):
+                try:
+                    args = json.loads(str(raw["args_json"]))
+                except json.JSONDecodeError as e:
+                    raise ValueError(f"step {sid!r} args_json is invalid JSON: {e}")
+            if args is None:
+                args = {}
             if not isinstance(args, dict):
                 raise ValueError(f"step {sid!r} args must be an object")
             deps = [str(d) for d in (raw.get("depends_on") or [])]
@@ -1518,23 +1557,23 @@ TOOLS = [
          "mode": {"type": "STRING", "enum": ["fast", "sharp"]}}}},
     {"name": "run_chain",
      "description": (
-         "Execute multiple actions as a DAG — independent steps run in parallel "
-         "at the same time, while dependent steps wait for depends_on. Stops "
-         "cleanly if a step fails or needs the go-phrase."),
+         "Run multiple actions in order or in parallel. Independent steps run at "
+         "the same time; steps with depends_on wait for prerequisites. Stops cleanly "
+         "if a step fails or needs the go-phrase."),
      "parameters": {"type": "OBJECT", "properties": {
          "steps": {
              "type": "ARRAY",
-             "description": "List of {id, tool, args, depends_on?, on_error?}",
+             "description": "List of steps to execute",
              "items": {
                  "type": "OBJECT",
                  "properties": {
                      "id": _s("unique step id, e.g. s1"),
-                     "tool": _s("tool name to execute"),
-                     "args": {"type": "OBJECT"},
+                     "tool": _s("tool name, e.g. click, type_text, read_text, look, status"),
+                     "args_json": _s("JSON object string of tool arguments, e.g. '{\"into\":\"chrome\",\"target\":\"Oziel\"}'"),
                      "depends_on": {"type": "ARRAY", "items": {"type": "STRING"}},
                      "on_error": {"type": "STRING", "enum": ["stop", "continue"]},
                  },
-                 "required": ["id", "tool", "args"],
+                 "required": ["id", "tool", "args_json"],
              },
          }},
          "required": ["steps"]}},

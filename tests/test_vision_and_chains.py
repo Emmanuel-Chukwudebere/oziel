@@ -189,3 +189,35 @@ class TestParallelAndChainExecution:
         assert "click_at" in hands._UI_EXCLUSIVE
         assert "run_chain" not in live.UI_TOOLS
         assert "take_screenshot" not in live.UI_TOOLS
+
+    def test_chain_accepts_args_json_for_gemini_live_schema(self):
+        h = self._make_hands()
+        seen = []
+
+        def fake_call(name, args, confirmed=False, can_confirm=False):
+            seen.append((name, args))
+            return {"ok": True}
+
+        with patch.object(h, "call", side_effect=fake_call):
+            res = h.do_run_chain([
+                {"id": "s1", "tool": "click", "args_json": '{"into": "chrome", "target": "Oziel"}'},
+            ])
+        assert res["ok"] is True
+        assert seen == [("click", {"into": "chrome", "target": "Oziel"})]
+
+    def test_read_text_falls_back_to_vision_when_uia_empty(self):
+        h = self._make_hands()
+        fake_img = Image.new("RGB", (320, 200), (15, 15, 15))
+        with patch.object(h, "_target", return_value=(123, "Windows Terminal")), \
+             patch.object(h, "_gemini_key", return_value="fake-key"), \
+             patch.object(hands, "_com"), \
+             patch.object(hands.touch, "uia", return_value=object()), \
+             patch.object(hands.touch, "controls", return_value=[]), \
+             patch.object(hands, "_front", return_value=999), \
+             patch.object(eyes, "capture_image", return_value=(fake_img, (0, 0, 320, 200))), \
+             patch.object(eyes, "describe", return_value="Running pytest -q: 119 passed"):
+            res = h.do_read_text(into="Windows Terminal")
+
+        assert res["ok"] is True
+        assert res["source"] == "vision"
+        assert "119 passed" in res["text"]

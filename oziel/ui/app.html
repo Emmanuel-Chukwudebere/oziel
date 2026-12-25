@@ -55,11 +55,11 @@
     justify-content: center; gap: 10px; padding: 16px 0;
   }
   #orb {
-    width: 300px; height: 300px; display: block; flex: 0 0 auto; margin: -16px 0;
+    width: 248px; height: 248px; display: block; flex: 0 0 auto; margin: 0 0 6px;
     -webkit-mask-image: linear-gradient(to bottom,
-      transparent 0%, #000 16%, #000 84%, transparent 100%);
+      transparent 0%, #000 10%, #000 90%, transparent 100%);
     mask-image: linear-gradient(to bottom,
-      transparent 0%, #000 16%, #000 84%, transparent 100%);
+      transparent 0%, #000 10%, #000 90%, transparent 100%);
   }
   .transcript {
     width: 100%; flex: 1 1 auto; min-height: 60px; position: relative;
@@ -249,7 +249,7 @@ const VOICES = [
    moving your cursor gently repels nearby particles.
    ============================================================ */
 const cvs = $("orb"), ctx = cvs.getContext("2d");
-const SIZE = 300, R = 98, N_PART = 380;
+const SIZE = 248, R = 78, N_PART = 340;
 const GOLDEN = Math.PI * (3 - Math.sqrt(5));
 let dpr = Math.min(window.devicePixelRatio || 1, 2);
 
