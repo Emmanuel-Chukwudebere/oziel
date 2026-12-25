@@ -109,9 +109,9 @@ class TestScreenshotAndVisionClick:
 
 
 class TestParallelAndChainExecution:
-    def _make_hands(self):
+    def _make_hands(self, **kwargs):
         with patch.object(hands._Apps, "_refresh", lambda self: self.ready.set()):
-            return hands.Hands()
+            return hands.Hands(**kwargs)
 
     def test_chain_runs_independent_steps_in_parallel(self):
         h = self._make_hands()
@@ -253,3 +253,83 @@ class TestParallelAndChainExecution:
         mock_type.assert_not_called()
         assert (789, 0x11, 0x56) == mock_keys.call_args_list[0].args
         assert (789, 0x0D) == mock_keys.call_args_list[1].args
+
+    def test_read_text_falls_back_to_vision_on_empty_or_short_terminal_uia(self):
+        h = self._make_hands()
+        fake_img = Image.new("RGB", (320, 200), (15, 15, 15))
+        # Empty string from UIA must still trigger vision fallback
+        with patch.object(h, "_target", return_value=(123, "Windows Terminal")), \
+             patch.object(h, "_gemini_key", return_value="fake-key"), \
+             patch.object(hands, "_com"), \
+             patch.object(hands.touch, "uia", return_value=object()), \
+             patch.object(hands.touch, "controls", return_value=[(object(), "document", "doc")]), \
+             patch.object(hands.touch, "value", return_value="   "), \
+             patch.object(hands, "_front", return_value=123), \
+             patch.object(eyes, "capture_image", return_value=(fake_img, (0, 0, 320, 200))), \
+             patch.object(eyes, "describe", return_value="pytest: 132 passed"):
+            res = h.do_read_text(into="Windows Terminal")
+        assert res["ok"] is True
+        assert res["source"] == "vision"
+        assert "132 passed" in res["text"]
+
+        # Short title-like text on a terminal must also trigger vision fallback
+        with patch.object(h, "_target", return_value=(123, "Windows Terminal")), \
+             patch.object(h, "_gemini_key", return_value="fake-key"), \
+             patch.object(hands, "_com"), \
+             patch.object(hands.touch, "uia", return_value=object()), \
+             patch.object(hands.touch, "controls", return_value=[(object(), "document", "doc")]), \
+             patch.object(hands.touch, "value", return_value="PowerShell"), \
+             patch.object(hands, "_front", return_value=123), \
+             patch.object(eyes, "capture_image", return_value=(fake_img, (0, 0, 320, 200))), \
+             patch.object(eyes, "describe", return_value="Agent is running tests"):
+            res2 = h.do_read_text(into="Windows Terminal")
+        assert res2["ok"] is True
+        assert res2["source"] == "vision"
+        assert "Agent is running tests" in res2["text"]
+
+    def test_run_chain_parses_string_steps_args_and_empty_args_json(self):
+        import json
+        h = self._make_hands()
+        seen = []
+
+        def fake_call(name, args, confirmed=False, can_confirm=False):
+            seen.append((name, args))
+            return {"ok": True, "tool": name}
+
+        steps_str = json.dumps([
+            {"id": "s1", "tool": "status", "args_json": ""},
+            {"id": "s2", "tool": "look", "args": '{"mode":"sharp"}', "depends_on": "s1"},
+        ])
+        with patch.object(h, "call", side_effect=fake_call):
+            res = h.do_run_chain(steps_str)
+        assert res["ok"] is True
+        assert seen == [("status", {}), ("look", {"mode": "sharp"})]
+
+    def test_conductor_voice_tools_start_list_read_stop(self):
+        import sys
+        from oziel import conductor
+        cond = conductor.SessionConductor()
+        h = self._make_hands(conductor=cond)
+
+        # Non-read-only command must gate without confirm
+        gated = h.call("session_start", {"command": "Remove-Item foo"}, can_confirm=True)
+        assert gated["ok"] is False
+        assert gated["status"] == "needs_go_phrase"
+
+        cmd = f'"{sys.executable}" -c "print(\'hello from conductor\')"'
+        started = h.call("session_start", {"command": cmd}, confirmed=True)
+        assert started["ok"] is True
+        sid = started["session_id"]
+        time.sleep(0.5)
+
+        listed = h.call("session_list", {})
+        assert listed["ok"] is True
+        assert any(s["session_id"] == sid for s in listed["sessions"])
+
+        read = h.call("session_read", {"session_id": sid, "tail": 10})
+        assert read["ok"] is True
+        assert any("hello from conductor" in ln for ln in read["tail"])
+
+        stopped = h.call("session_stop", {"session_id": sid})
+        assert stopped["ok"] is True
+

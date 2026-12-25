@@ -200,10 +200,16 @@ class SessionConductor:
         self._emit({"type": "session.status", "session_id": session_id, "status": "stopped"})
         return {"ok": True, "session_id": session_id, "status": "stopped"}
 
-    def list_sessions(self) -> list[dict]:
+    def list_sessions(self, tail: int = 8) -> list[dict]:
         with self._lock:
             items = list(self._sessions.values())
-        return [s.snapshot(tail=8) for s in items]
+        return [s.snapshot(tail=tail) for s in items]
+
+    def read_output(self, session_id: str, tail: int = 30) -> dict:
+        snap = self.get_session(session_id, tail=tail)
+        if snap is None:
+            return {"ok": False, "error": f"unknown session {session_id!r}"}
+        return {"ok": True, **snap}
 
     def get_session(self, session_id: str, tail: int = 25) -> dict | None:
         with self._lock:

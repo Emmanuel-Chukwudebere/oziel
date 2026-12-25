@@ -136,6 +136,38 @@
   .sess-btn { height: 34px; padding: 0 12px; border-radius: var(--r-md); border: 1px solid var(--hair); background: var(--surface-raised); color: var(--cream); font-size: 12px; font-weight: 500; cursor: pointer; }
   .sess-btn.primary { border-color: var(--accent-line); color: var(--accent); background: var(--accent-soft); }
   .sess-start { display: flex; gap: var(--s-2); }
+  .voice-btn {
+    min-height: 44px;
+    padding: 0 22px;
+    border-radius: 999px;
+    border: 1px solid var(--accent-line);
+    background: var(--surface);
+    color: var(--cream);
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: var(--s-2);
+    transition: transform 0.12s ease, background-color 0.15s ease, border-color 0.15s ease;
+  }
+  .voice-btn.live {
+    background: var(--accent-soft);
+    border-color: var(--accent);
+    color: var(--accent);
+  }
+  .voice-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
+  .voice-btn.live .voice-dot { background: var(--accent); box-shadow: 0 0 8px var(--accent); }
+  .transcript {
+    display: flex;
+    flex-direction: column;
+    gap: var(--s-2);
+    max-height: 180px;
+    overflow-y: auto;
+  }
+  .tr-line { font-size: 13px; line-height: 1.4; color: var(--cream); padding: 6px 10px; border-radius: var(--r-md); background: var(--bg); border: 1px solid var(--hair); }
+  .tr-line strong { font-size: 10px; letter-spacing: 0.12em; text-transform: uppercase; color: var(--muted); margin-right: 6px; }
+  .tr-line.you strong { color: var(--accent); }
   .approval-card {
     display: none;
     padding: var(--s-4);
@@ -186,6 +218,10 @@
   <section class="orb-stage">
     <canvas id="remoteOrb" class="orb-canvas sm" aria-hidden="true"></canvas>
     <div id="orbLabel" class="orb-status">Private Connection · Ready</div>
+    <button id="micBtn" class="voice-btn" type="button">
+      <span class="voice-dot"></span>
+      <span id="micLabel">Hold or Tap to Talk</span>
+    </button>
   </section>
 
   <section class="actions" aria-label="Quick Controls">
@@ -239,6 +275,16 @@
       <img id="shotImg" alt="Remote laptop screenshot">
     </div>
     <p id="shotEmpty" class="empty">Tap <strong>Peek Screen</strong> to fetch a live encrypted snapshot from your Windows laptop.</p>
+  </section>
+
+  <section class="panel">
+    <div class="panel-head">
+      <span class="overline">Live Transcript</span>
+      <span id="micGateMeta" class="font-mono" style="font-size:11px;color:var(--muted);">Mic off</span>
+    </div>
+    <div id="transcriptList" class="transcript">
+      <p class="empty">Tap <strong>Talk</strong> above to speak to your laptop. Silence stays on your phone and uses 0 KB/s.</p>
+    </div>
   </section>
 
   <section class="panel">
@@ -299,7 +345,111 @@
   const approvalMsg = document.getElementById("approvalMsg");
   const approvalYes = document.getElementById("approvalYes");
   const approvalNo = document.getElementById("approvalNo");
+  const micBtn = document.getElementById("micBtn");
+  const micLabel = document.getElementById("micLabel");
+  const micGateMeta = document.getElementById("micGateMeta");
+  const transcriptList = document.getElementById("transcriptList");
   let pendingApprovalId = null;
+
+  function appendTranscript(who, text) {
+    if (!transcriptList || !text) return;
+    const empty = transcriptList.querySelector(".empty");
+    if (empty) empty.remove();
+    const row = document.createElement("div");
+    row.className = "tr-line " + (who === "you" ? "you" : "oziel");
+    row.innerHTML = `<strong>${esc(who)}</strong>${esc(text)}`;
+    transcriptList.appendChild(row);
+    while (transcriptList.children.length > 40) transcriptList.firstElementChild.remove();
+    transcriptList.scrollTop = transcriptList.scrollHeight;
+  }
+
+  // Silence-gated 16 kHz mono int16 PCM uplink (0x01) + 24 kHz downlink playback (0x02)
+  let micActive = false;
+  let micStream = null;
+  let micCtx = null;
+  let micProc = null;
+  let playCtx = null;
+  let playAt = 0;
+
+  function downsampleTo16kInt16(float32, srcRate) {
+    const ratio = srcRate / 16000;
+    const outLen = Math.floor(float32.length / ratio);
+    const pcm = new Int16Array(outLen);
+    let sumSq = 0;
+    for (let i = 0; i < outLen; i++) {
+      const s = Math.max(-1, Math.min(1, float32[Math.floor(i * ratio)] || 0));
+      sumSq += s * s;
+      pcm[i] = s < 0 ? s * 0x8000 : s * 0x7FFF;
+    }
+    const rms = Math.sqrt(sumSq / Math.max(1, outLen));
+    return { pcm, rms };
+  }
+
+  function playPcm24k(bytes) {
+    try {
+      if (!playCtx) playCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 24000 });
+      if (playCtx.state === "suspended") playCtx.resume();
+      const view = new Int16Array(bytes.buffer, bytes.byteOffset, Math.floor(bytes.byteLength / 2));
+      const buf = playCtx.createBuffer(1, view.length, 24000);
+      const ch = buf.getChannelData(0);
+      for (let i = 0; i < view.length; i++) ch[i] = view[i] / 0x8000;
+      const src = playCtx.createBufferSource();
+      src.buffer = buf;
+      src.connect(playCtx.destination);
+      const startAt = Math.max(playCtx.currentTime, playAt);
+      src.start(startAt);
+      playAt = startAt + buf.duration;
+    } catch {}
+  }
+
+  async function toggleMic() {
+    if (micActive) {
+      micActive = false;
+      if (micProc) { try { micProc.disconnect(); } catch {} micProc = null; }
+      if (micStream) { micStream.getTracks().forEach((t) => t.stop()); micStream = null; }
+      if (micCtx) { try { await micCtx.close(); } catch {} micCtx = null; }
+      micBtn?.classList.remove("live");
+      if (micLabel) micLabel.textContent = "Hold or Tap to Talk";
+      if (micGateMeta) micGateMeta.textContent = "Mic off";
+      orb.setState(ws && ws.readyState === WebSocket.OPEN ? "online" : "offline");
+      return;
+    }
+    if (!navigator.mediaDevices?.getUserMedia) {
+      orbLabel.textContent = "Mic unavailable in this browser";
+      return;
+    }
+    try {
+      micStream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
+      micCtx = new (window.AudioContext || window.webkitAudioContext)();
+      const src = micCtx.createMediaStreamSource(micStream);
+      micProc = micCtx.createScriptProcessor(4096, 1, 1);
+      micActive = true;
+      micBtn?.classList.add("live");
+      if (micLabel) micLabel.textContent = "Listening · Tap to stop";
+      if (micGateMeta) micGateMeta.textContent = "Silence gated";
+      sendCmd({ type: "audio.claim" });
+      orb.setState("speaking");
+
+      micProc.onaudioprocess = (ev) => {
+        if (!micActive || !ws || ws.readyState !== WebSocket.OPEN) return;
+        const input = ev.inputBuffer.getChannelData(0);
+        const { pcm, rms } = downsampleTo16kInt16(input, micCtx.sampleRate);
+        if (rms < 0.015) {
+          if (micGateMeta) micGateMeta.textContent = "Quiet · 0 KB/s";
+          return;
+        }
+        if (micGateMeta) micGateMeta.textContent = "Sending speech";
+        const frame = new Uint8Array(1 + pcm.byteLength);
+        frame[0] = 0x01;
+        frame.set(new Uint8Array(pcm.buffer), 1);
+        ws.send(frame);
+      };
+      src.connect(micProc);
+      micProc.connect(micCtx.destination);
+    } catch {
+      orbLabel.textContent = "Allow microphone access to talk";
+    }
+  }
 
   function esc(s) {
     return String(s || "").replace(/[&<>"']/g, (c) => (
@@ -434,6 +584,8 @@
             shotImg.src = URL.createObjectURL(blob);
             shotWrap.classList.add("show");
             shotEmpty.style.display = "none";
+          } else if (buf[0] === 0x02) {
+            playPcm24k(buf.slice(1));
           }
           return;
         }
@@ -462,6 +614,12 @@
           pendingApprovalId = msg.id || msg.request_id || "latest";
           approvalMsg.textContent = msg.summary || msg.text || "Confirm this action on your laptop?";
           approvalCard.classList.add("show");
+        } else if (msg.type === "you" || msg.type === "oziel") {
+          appendTranscript(msg.type, msg.text || "");
+        } else if (msg.type === "tool.start") {
+          appendTranscript("action", `${msg.name || "task"}…`);
+        } else if (msg.type === "tool.done") {
+          appendTranscript("done", `${msg.name || "task"} ${msg.ok === false ? "failed" : "finished"}`);
         } else if (msg.type === "eyes.frame_meta") {
           shotMeta.textContent = `${msg.window || "screen"} · ${msg.size_kb || "?"} KB`;
         } else if (msg.type === "notice") {
@@ -482,6 +640,9 @@
     btn.addEventListener("click", () => sendCmd({ type: btn.dataset.cmd }));
   });
 
+  if (micBtn) {
+    micBtn.addEventListener("click", () => { toggleMic(); });
+  }
   if (sessRefresh) {
     sessRefresh.addEventListener("click", () => sendCmd({ type: "session.list" }));
   }

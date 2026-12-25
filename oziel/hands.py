@@ -455,10 +455,11 @@ _UI_EXCLUSIVE = frozenset({
 
 
 class Hands:
-    def __init__(self, on_notice=None, on_screenshot=None):
+    def __init__(self, on_notice=None, on_screenshot=None, conductor=None):
         self.apps = _Apps()
         self.on_notice = on_notice          # callable(text): a timer rang
         self.on_screenshot = on_screenshot  # callable(meta: dict, data: bytes)
+        self.conductor = conductor          # optional SessionConductor (M4)
         self._ui_lock = threading.Lock()
 
     def call(self, name: str, args: dict, confirmed: bool = False,
@@ -727,9 +728,16 @@ class Hands:
                 got = next((v for e, _k, _n in docs if (v := touch.value(e))), None)
                 if not got and _front() == hwnd:
                     got = touch.value(touch.focused(u))
-            if got is None:
-                # Auto-vision fallback when an app (e.g. Windows Terminal, canvas)
-                # doesn't expose its text over UI Automation.
+            got_clean = (got or "").strip() if isinstance(got, str) else ""
+            is_terminal = bool(re.search(
+                r"\b(terminal|powershell|cmd|command prompt|bash|wsl|wt|cascadia|pwsh|agy|claude)\b",
+                f"{title} {into}",
+                re.I,
+            ))
+            needs_vision = (not got_clean) or (is_terminal and len(got_clean) < 24)
+            if needs_vision:
+                # Auto-vision fallback when an app (e.g. Windows Terminal, canvas,
+                # Electron) returns empty/minimal text over UI Automation.
                 key = self._gemini_key()
                 if key:
                     img, _rect = eyes.capture_image(hwnd=hwnd)
@@ -737,7 +745,8 @@ class Hands:
                     prompt = (
                         f"Read and transcribe the visible text in {title!r}"
                         + (f" focusing on the {field!r} field" if field else "")
-                        + ". Return the key text concisely (especially errors, commands, or status)."
+                        + ". If this is a terminal or coding agent, summarize what it is "
+                        "currently doing, any commands/output shown, errors, or prompts waiting for input."
                     )
                     desc = eyes.describe(jpeg, prompt, key)
                     return {
@@ -746,7 +755,8 @@ class Hands:
                         "source": "vision",
                         "text": desc[:3000],
                     }
-                return {"ok": False, "error": f"{title!r} doesn't share its text"}
+                if not got_clean:
+                    return {"ok": False, "error": f"{title!r} doesn't share its text"}
             return {"ok": True, "window": title, "source": "uia",
                     "text": got[-3000:], "cut": len(got) > 3000}
 
@@ -1099,6 +1109,11 @@ class Hands:
         Independent ready steps run simultaneously; UI-exclusive steps serialize
         automatically. Stops downstream branches on failure or needs_go_phrase.
         """
+        if isinstance(steps, str):
+            try:
+                steps = json.loads(steps)
+            except json.JSONDecodeError as e:
+                raise ValueError(f"steps JSON is invalid: {e}")
         if not isinstance(steps, list) or not steps:
             raise ValueError("steps must be a non-empty list")
         if len(steps) > 12:
@@ -1117,16 +1132,33 @@ class Hands:
             if not tool or tool == "run_chain":
                 raise ValueError(f"invalid step tool {tool!r}")
             args = raw.get("args")
-            if args is None and raw.get("args_json"):
-                try:
-                    args = json.loads(str(raw["args_json"]))
-                except json.JSONDecodeError as e:
-                    raise ValueError(f"step {sid!r} args_json is invalid JSON: {e}")
+            if isinstance(args, str):
+                s = args.strip()
+                if not s:
+                    args = {}
+                else:
+                    try:
+                        args = json.loads(s)
+                    except json.JSONDecodeError as e:
+                        raise ValueError(f"step {sid!r} args string is invalid JSON: {e}")
+            if args is None and raw.get("args_json") is not None:
+                aj = str(raw.get("args_json") or "").strip()
+                if not aj:
+                    args = {}
+                else:
+                    try:
+                        args = json.loads(aj)
+                    except json.JSONDecodeError as e:
+                        raise ValueError(f"step {sid!r} args_json is invalid JSON: {e}")
             if args is None:
                 args = {}
             if not isinstance(args, dict):
                 raise ValueError(f"step {sid!r} args must be an object")
-            deps = [str(d) for d in (raw.get("depends_on") or [])]
+            raw_deps = raw.get("depends_on") or []
+            if isinstance(raw_deps, str):
+                deps = [raw_deps.strip()] if raw_deps.strip() else []
+            else:
+                deps = [str(d) for d in raw_deps if str(d).strip()]
             on_error = str(raw.get("on_error") or "stop").lower()
             norm_steps.append({
                 "id": sid, "tool": tool, "args": args,
@@ -1516,6 +1548,36 @@ class Hands:
             "note": "say 'undo delete' to restore these exact items",
         }
 
+    def _need_conductor(self):
+        if self.conductor is None:
+            raise ValueError("coding session conductor is not attached")
+        return self.conductor
+
+    def do_session_start(self, command: str, cwd: str = "", confirmed=False, can_confirm=False, **_):
+        """Start a managed terminal/coding session (safe read-only or confirmed)."""
+        cmd = (command or "").strip()
+        if not cmd:
+            raise ValueError("empty command")
+        if not confirmed and not _read_only(cmd):
+            return self._gate(f"start session: {cmd}", can_confirm)
+        return self._need_conductor().start_session(cmd, cwd=cwd or None)
+
+    def do_session_list(self, tail: int = 8, **_):
+        """List active/recent managed coding sessions and their latest output lines."""
+        return {"ok": True, "sessions": self._need_conductor().list_sessions(tail=tail)}
+
+    def do_session_read(self, session_id: str, tail: int = 30, **_):
+        """Read the latest terminal output tail of a managed coding session."""
+        return self._need_conductor().read_output(session_id, tail=tail)
+
+    def do_session_input(self, session_id: str, text: str, **_):
+        """Send a reply/line to a managed coding session (respects human-control lock)."""
+        return self._need_conductor().send_input(session_id, text)
+
+    def do_session_stop(self, session_id: str, **_):
+        """Stop a running managed coding session."""
+        return self._need_conductor().stop_session(session_id)
+
     def do_list_trash(self, limit: int = 10, **_):
         """List recent undoable delete batches stored locally on this laptop."""
         root = _trash_root()
@@ -1826,5 +1888,31 @@ TOOLS = [
     {"name": "undo_delete",
      "description": "Restore deleted files from Oziel Trash back to their original paths (default: most recent batch).",
      "parameters": {"type": "OBJECT", "properties": {"batch_id": _s("optional batch id from list_trash")}}},
+    {"name": "session_start",
+     "description": "Start a managed terminal or coding session whose output Oziel and the phone can monitor and control.",
+     "parameters": {"type": "OBJECT", "properties": {
+         "command": _s("command to run"),
+         "cwd": _s("optional working directory")},
+         "required": ["command"]}},
+    {"name": "session_list",
+     "description": "List managed terminal and coding sessions with their status and recent output lines.",
+     "parameters": {"type": "OBJECT", "properties": {"tail": {"type": "INTEGER"}}}},
+    {"name": "session_read",
+     "description": "Read the latest output tail from a managed coding session by session_id.",
+     "parameters": {"type": "OBJECT", "properties": {
+         "session_id": _s("session id from session_list"),
+         "tail": {"type": "INTEGER"}},
+         "required": ["session_id"]}},
+    {"name": "session_input",
+     "description": "Send a line of text or confirmation reply to a managed coding session.",
+     "parameters": {"type": "OBJECT", "properties": {
+         "session_id": _s("session id from session_list"),
+         "text": _s("line to send")},
+         "required": ["session_id", "text"]}},
+    {"name": "session_stop",
+     "description": "Stop a running managed coding session.",
+     "parameters": {"type": "OBJECT", "properties": {
+         "session_id": _s("session id from session_list")},
+         "required": ["session_id"]}},
 ]
 NAMES = {t["name"] for t in TOOLS}

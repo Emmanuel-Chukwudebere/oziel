@@ -193,6 +193,7 @@ class Api:
             on_screenshot=self._on_screenshot,
         )
         self.hub = daemon.OzielHub(auth=self.auth, audit=self.audit, hand=self.hands)
+        self.hands.conductor = self.hub.conductor
         self.hub.set_handlers(
             on_abort=self._abort_tools,
             on_lock_pc=lambda: self.hands.do_system("lock"),
@@ -380,6 +381,11 @@ class Api:
                 "or listing controls — start immediately. Whenever you have trouble "
                 "finding a tab, button, or text, take a sharp screenshot with "
                 "look(mode='sharp', mark_controls=true) to see what is really on screen. "
+                "For terminals or coding agents (Windows Terminal, PowerShell, AGY, Claude Code), "
+                "read_text automatically takes a sharp screenshot when UI text is empty or minimal — "
+                "or call look(into='terminal', mode='sharp') directly to read and explain what the agent is doing. "
+                "To launch or steer background coding/terminal runs, use session_start, session_list, "
+                "session_read, session_input, and session_stop. "
                 "Go-phrase: when a tool returns needs_go_phrase, say in a few "
                 "words what you're about to do and ask the owner for their "
                 "go-phrase. You don't know it and must never say, guess or "
