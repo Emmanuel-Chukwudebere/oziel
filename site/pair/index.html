@@ -100,7 +100,7 @@
 
       <div class="field">
         <label for="relayUrl">Tunnel Relay URL</label>
-        <input id="relayUrl" class="input" type="url" placeholder="wss://relay.oziel.dev">
+        <input id="relayUrl" class="input" type="url" placeholder="wss://oziel-relay.oziel-relay.workers.dev">
       </div>
 
       <button id="pairBtn" class="btn btn-primary btn-block">Start Encrypted Handshake</button>
@@ -143,7 +143,7 @@
     statusEl.textContent = `QR detected for laptop ${frag.hfp}. Enter the 8-character code shown on screen.`;
     statusEl.className = "msg ok";
   } else {
-    relayUrlEl.value = "wss://relay.oziel.dev";
+    relayUrlEl.value = "wss://oziel-relay.oziel-relay.workers.dev";
   }
 
   pairBtn.addEventListener("click", async () => {

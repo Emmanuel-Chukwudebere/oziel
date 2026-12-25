@@ -449,6 +449,15 @@
     color: var(--cream);
   }
   .compare-head h2 em { font-style: italic; color: var(--accent); }
+  .tbl-hint {
+    display: none;
+    font-family: var(--mono);
+    font-size: 10px;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--muted);
+    margin-bottom: var(--s-2);
+  }
   .tbl-wrap { overflow-x: auto; }
   table {
     width: 100%;
@@ -518,6 +527,7 @@
     .band.flip .band-copy { order: 1; }
     .band.flip .band-art { order: 2; }
     .dag-wave { grid-template-columns: 1fr; }
+    .tbl-hint { display: block; }
     .hero-ctas { width: 100%; }
     .hero-ctas .btn { flex: 1 1 160px; }
   }
@@ -631,7 +641,7 @@
         <div class="dag-join">↓ all succeeded</div>
         <div class="dag-final">
           <span><strong>Wave 2 ·</strong> Send sharp screenshot to phone</span>
-          <span style="color:var(--ok); font-family:var(--mono); font-size:12px;">142 KB</span>
+          <span style="color:var(--ok); font-family:var(--mono); font-size:12px; white-space:nowrap; flex-shrink:0;">142 KB</span>
         </div>
       </div>
     </div>
@@ -664,6 +674,7 @@
       <span class="overline">Why Oziel</span>
       <h2>Same category. <em>Different rules.</em></h2>
     </div>
+    <div class="tbl-hint">Swipe to compare →</div>
     <div class="tbl-wrap">
       <table>
         <thead>

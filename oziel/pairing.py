@@ -40,7 +40,7 @@ from oziel import config, secrets
 PAIRING_TTL = 60.0
 MAX_PAIR_ATTEMPTS = 3
 DEFAULT_WEB_URL = "https://oziel.vercel.app"
-DEFAULT_RELAY_URL = "wss://relay.oziel.dev"
+DEFAULT_RELAY_URL = "wss://oziel-relay.oziel-relay.workers.dev"
 
 _HOST_KEY_SECRET = "host_ed25519_priv"
 _CODE_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"  # no 0/O/1/I confusion

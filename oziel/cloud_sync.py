@@ -24,7 +24,7 @@ from oziel import pairing
 MAGIC = b"OZB1"
 NONCE_LEN = 12
 EMPTY_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-DEFAULT_RELAY_HTTP = "https://relay.oziel.dev"
+DEFAULT_RELAY_HTTP = "https://oziel-relay.oziel-relay.workers.dev"
 
 
 def derive_backup_key(auth: pairing.DeviceAuth) -> bytes:
