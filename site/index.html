@@ -134,24 +134,183 @@
   }
 
   .tunnel-diagram {
-    display: grid; grid-template-columns: 1fr 140px 1fr; gap: 20px; align-items: center;
+    display: grid; grid-template-columns: 270px 104px minmax(0, 1fr); gap: 20px; align-items: stretch;
   }
-  .node {
+  .mock-shell {
     border: 1px solid var(--line-light); border-radius: 20px;
-    background: var(--obsidian-2); padding: 22px; min-height: 158px;
-    display: flex; flex-direction: column; justify-content: space-between; gap: 12px;
+    background: #171715; overflow: hidden; display: flex; flex-direction: column;
+    min-height: 278px;
   }
-  .node-k {
-    font-family: var(--mono); font-size: 10px; letter-spacing: 0.12em;
+  .mock-bar {
+    height: 32px; padding: 0 12px; border-bottom: 1px solid var(--line-light);
+    display: flex; align-items: center; justify-content: space-between;
+    font-family: var(--mono); font-size: 9.5px; letter-spacing: 0.08em;
     text-transform: uppercase; color: rgba(247, 242, 232, 0.45);
+    background: rgba(255,255,255,0.02);
   }
-  .node-v { font-family: var(--serif); font-size: 26px; line-height: 1.15; color: #F7F2E8; }
-  .node-v em { color: var(--amber-glow); font-style: italic; }
-  .node-meta { font-family: var(--mono); font-size: 11.5px; color: rgba(247, 242, 232, 0.6); }
-  .node-meta.ok { color: var(--ok-bright); }
+  .mock-bar .live-dot { color: var(--ok-bright); }
+  .mock-body {
+    flex: 1; padding: 14px; display: flex; flex-direction: column; gap: 10px;
+    position: relative;
+  }
+  .mock-body.fade-in { animation: mockSwap 0.28s cubic-bezier(0.22, 1, 0.36, 1); }
+  @keyframes mockSwap { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: translateY(0); } }
+
+  /* Mini Phone UI */
+  .m-phone-head {
+    display: flex; align-items: center; justify-content: space-between;
+    font-size: 11px; color: rgba(247,242,232,0.85); font-weight: 500;
+  }
+  .m-pill {
+    font-family: var(--mono); font-size: 9px; padding: 2px 7px; border-radius: 999px;
+    background: rgba(94, 201, 142, 0.14); color: var(--ok-bright);
+  }
+  .m-pill.amber { background: rgba(226, 168, 75, 0.16); color: var(--amber-glow); }
+  .m-shot {
+    border-radius: 10px; border: 1px solid rgba(255,255,255,0.12);
+    background: #0d0d0c; padding: 10px; display: flex; flex-direction: column; gap: 5px;
+    font-family: var(--mono); font-size: 9px; color: rgba(247,242,232,0.65);
+  }
+  .m-shot-line { height: 5px; border-radius: 3px; background: rgba(255,255,255,0.12); }
+  .m-shot-line.ok { background: rgba(94, 201, 142, 0.55); width: 68%; }
+  .m-shot-line.am { background: rgba(226, 168, 75, 0.55); width: 46%; }
+  .m-shot-cap {
+    display: flex; justify-content: space-between; margin-top: 3px;
+    font-size: 9px; color: rgba(247,242,232,0.45);
+  }
+  .m-btn-row { display: grid; grid-template-columns: 1fr 1fr; gap: 7px; margin-top: auto; }
+  .m-btn {
+    min-height: 30px; border-radius: 9px; border: 1px solid var(--line-light);
+    background: rgba(255,255,255,0.04); color: #F7F2E8;
+    font-size: 10.5px; font-weight: 500; cursor: pointer;
+    transition: background 0.15s ease, border-color 0.15s ease;
+  }
+  .m-btn:hover { background: rgba(255,255,255,0.09); }
+  .m-btn.primary { background: var(--amber); color: #111110; border-color: var(--amber); font-weight: 600; }
+  .m-btn.primary:hover { background: var(--amber-glow); }
+
+  /* Mini Windows Desktop UI */
+  .win-frame {
+    flex: 1; border-radius: 12px; border: 1px solid rgba(255,255,255,0.10);
+    background: #0e0e0d; display: flex; flex-direction: column; overflow: hidden;
+    position: relative;
+  }
+  .win-titlebar {
+    height: 24px; padding: 0 10px; background: #1c1c1a;
+    border-bottom: 1px solid rgba(255,255,255,0.06);
+    display: flex; align-items: center; justify-content: space-between;
+    font-family: var(--mono); font-size: 9.5px; color: rgba(247,242,232,0.55);
+  }
+  .win-ctrl { display: flex; gap: 6px; }
+  .win-ctrl i { width: 7px; height: 7px; border-radius: 1px; background: rgba(255,255,255,0.16); display: block; }
+  .win-content { flex: 1; padding: 12px; display: flex; flex-direction: column; gap: 8px; position: relative; }
+  .taskbar {
+    height: 22px; background: #181816; border-top: 1px solid rgba(255,255,255,0.06);
+    display: flex; align-items: center; justify-content: space-between; padding: 0 10px;
+    font-family: var(--mono); font-size: 8.5px; color: rgba(247,242,232,0.4);
+  }
+
+  /* Peek reticle overlay */
+  .reticle {
+    position: absolute; inset: 8px; pointer-events: none;
+    border: 1px solid rgba(226, 168, 75, 0.45); border-radius: 8px;
+    box-shadow: inset 0 0 28px rgba(226, 168, 75, 0.08);
+    animation: reticlePulse 2.4s ease-in-out infinite;
+  }
+  .reticle-tag {
+    position: absolute; top: 12px; right: 14px;
+    font-family: var(--mono); font-size: 9px; padding: 2px 6px; border-radius: 5px;
+    background: var(--amber); color: #111110; font-weight: 700;
+  }
+  @keyframes reticlePulse { 0%,100% { opacity: 0.7; } 50% { opacity: 1; } }
+
+  .term-line { font-family: var(--mono); font-size: 11px; color: rgba(247,242,232,0.75); line-height: 1.5; }
+  .term-line .ok { color: var(--ok-bright); }
+  .term-line .am { color: var(--amber-glow); }
+  .term-line .dim { color: rgba(247,242,232,0.38); }
+
+  /* Vision Click canvas */
+  .canvas-app { display: grid; grid-template-columns: 78px 1fr; gap: 10px; flex: 1; }
+  .ca-side {
+    border-right: 1px solid rgba(255,255,255,0.06); padding-right: 8px;
+    display: flex; flex-direction: column; gap: 6px;
+  }
+  .ca-tool { height: 14px; border-radius: 4px; background: rgba(255,255,255,0.07); }
+  .ca-main { display: flex; flex-direction: column; gap: 10px; position: relative; }
+  .ca-toolbar { display: flex; justify-content: flex-end; gap: 6px; position: relative; }
+  .ca-btn {
+    padding: 5px 10px; border-radius: 6px; font-size: 10px; font-weight: 500;
+    background: rgba(255,255,255,0.07); color: rgba(247,242,232,0.7);
+    position: relative;
+  }
+  .ca-btn.target {
+    background: rgba(226, 168, 75, 0.16); color: #F7F2E8;
+    border: 1.5px solid var(--amber-glow);
+  }
+  .som-tag {
+    position: absolute; top: -11px; left: -6px;
+    background: var(--amber-glow); color: #111110;
+    font-family: var(--mono); font-size: 8.5px; font-weight: 700;
+    padding: 1px 5px; border-radius: 4px;
+  }
+  .ca-doc {
+    flex: 1; border-radius: 8px; border: 1px dashed rgba(255,255,255,0.12);
+    padding: 10px; display: flex; flex-direction: column; gap: 6px;
+  }
+  .ca-cursor {
+    position: absolute; right: 26px; top: 18px; width: 14px; height: 14px;
+    pointer-events: none; animation: cursorGlide 2.8s cubic-bezier(0.22,1,0.36,1) infinite;
+  }
+  .ca-ripple {
+    position: absolute; right: 28px; top: 8px; width: 18px; height: 18px;
+    border-radius: 50%; border: 2px solid var(--amber-glow);
+    pointer-events: none; animation: rippleHit 2.8s ease-out infinite;
+  }
+  @keyframes cursorGlide {
+    0% { transform: translate(-75px, 68px); }
+    42%, 75% { transform: translate(0, 0); }
+    100% { transform: translate(-75px, 68px); }
+  }
+  @keyframes rippleHit {
+    0%, 40% { opacity: 0; transform: scale(0.4); }
+    48% { opacity: 1; transform: scale(0.8); }
+    72% { opacity: 0; transform: scale(2.2); }
+    100% { opacity: 0; transform: scale(0.4); }
+  }
+
+  /* Parallel Chain visual */
+  .wave-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+  .wave-card {
+    border: 1px solid rgba(255,255,255,0.10); border-radius: 9px;
+    background: #171715; padding: 9px; display: flex; flex-direction: column; gap: 5px;
+  }
+  .wave-card span { font-family: var(--mono); font-size: 8.5px; color: var(--amber-glow); text-transform: uppercase; }
+  .wave-card strong { font-size: 11px; color: #F7F2E8; font-weight: 500; }
+  .wave-prog { height: 3px; border-radius: 2px; background: rgba(255,255,255,0.08); overflow: hidden; }
+  .wave-prog i { display: block; height: 100%; width: 100%; background: var(--ok-bright); animation: fillWave 2.4s ease-out infinite; }
+  @keyframes fillWave { 0% { transform: scaleX(0.1); transform-origin: left; } 55%, 100% { transform: scaleX(1); transform-origin: left; } }
+  .wave-join { text-align: center; font-family: var(--mono); font-size: 9px; color: rgba(247,242,232,0.42); }
+  .wave-final {
+    border: 1px solid rgba(94, 201, 142, 0.36); background: rgba(94, 201, 142, 0.08);
+    border-radius: 9px; padding: 9px 12px; display: flex; justify-content: space-between; align-items: center;
+    font-size: 11px; color: #F7F2E8;
+  }
+
+  /* Safe Delete file list */
+  .file-list { display: flex; flex-direction: column; gap: 6px; }
+  .file-row {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 7px 10px; border-radius: 8px; border: 1px solid rgba(255,255,255,0.08);
+    background: #161614; font-family: var(--mono); font-size: 10.5px; color: rgba(247,242,232,0.8);
+    transition: all 0.24s ease;
+  }
+  .file-row.warn { border-color: rgba(226, 168, 75, 0.55); background: rgba(226, 168, 75, 0.10); color: #F7F2E8; }
+  .file-row.trashed { opacity: 0.42; text-decoration: line-through; border-style: dashed; }
+  .file-row small { font-size: 9px; color: rgba(247,242,232,0.48); }
+  .file-row.warn small { color: var(--amber-glow); }
 
   .wire {
-    position: relative; height: 64px; display: flex; flex-direction: column;
+    position: relative; height: 100%; min-height: 54px; display: flex; flex-direction: column;
     align-items: center; justify-content: center; gap: 8px;
   }
   .wire-line {
@@ -165,8 +324,8 @@
   }
   @keyframes shoot { from { left: -24px; } to { left: 100%; } }
   .wire-label {
-    font-family: var(--mono); font-size: 10px; letter-spacing: 0.1em;
-    color: var(--amber-glow); text-transform: uppercase;
+    font-family: var(--mono); font-size: 9.5px; letter-spacing: 0.1em;
+    color: var(--amber-glow); text-transform: uppercase; text-align: center;
   }
 
   /* ---- STICKY SCROLL CHOREOGRAPHY (inspired by Duet's depth, 100% Oziel) ---- */
@@ -321,26 +480,30 @@
           <button class="bpill" data-flow="chain">Parallel Chain</button>
           <button class="bpill" data-flow="undo">Safe Delete</button>
         </div>
-        <span class="bridge-badge">● AES-256-GCM · Live Relay</span>
+        <span class="bridge-badge">● Private · Live Connection</span>
       </div>
 
       <div class="tunnel-diagram">
-        <div class="node">
-          <span class="node-k">Phone Browser · oziel.vercel.app</span>
-          <div id="phoneLine" class="node-v">“Send me a <em>sharp screenshot</em>.”</div>
-          <span id="phoneMeta" class="node-meta">Passkey unlocked · WebCrypto ready</span>
+        <div class="mock-shell">
+          <div class="mock-bar">
+            <span>oziel.vercel.app</span>
+            <span class="live-dot">● Private</span>
+          </div>
+          <div id="phoneMock" class="mock-body"></div>
         </div>
 
         <div class="wire">
-          <span class="wire-label">Blind Relay</span>
+          <span class="wire-label">Encrypted</span>
           <div class="wire-line"><i class="packet"></i></div>
-          <span class="wire-label" style="color:rgba(247,242,232,0.4)">Ciphertext only</span>
+          <span class="wire-label" style="color:rgba(247,242,232,0.42)">Only you</span>
         </div>
 
-        <div class="node">
-          <span class="node-k">Your Windows Laptop</span>
-          <div id="pcLine" class="node-v">1920px frame captured &amp; <em>sealed</em>.</div>
-          <span id="pcMeta" class="node-meta ok">✓ 142 KB delivered · logged locally</span>
+        <div class="mock-shell">
+          <div class="mock-bar">
+            <span>Your Laptop</span>
+            <span id="pcBarTag">Live</span>
+          </div>
+          <div id="pcMock" class="mock-body"></div>
         </div>
       </div>
     </div>
@@ -349,27 +512,27 @@
   <section id="theater" class="scroll-theater" aria-label="Interactive capabilities walkthrough">
     <div class="chapters">
       <article class="chap active" data-chap="0">
-        <span class="chap-num">01 · Zero-account tunnel</span>
+        <span class="chap-num">01 · Simple private login</span>
         <h2>Pair in ten seconds. <em>No email.</em></h2>
-        <p>Your laptop seals an Ed25519 identity key in Windows DPAPI. Scan a 60-second code, match the same 4-digit + emoji check on both screens, and return anytime with Face ID or fingerprint.</p>
+        <p>No passwords, no sign-up forms, no inbox codes. Match a short code on your laptop and phone once, then unlock with Face ID or fingerprint whenever you come back.</p>
       </article>
 
       <article class="chap" data-chap="1">
-        <span class="chap-num">02 · DPI-aware vision</span>
-        <h2>Sees custom apps. Hits the <em>exact</em> button.</h2>
-        <p>When Windows UI Automation misses Electron or canvas widgets, Oziel drops straight into Set-of-Mark numbering and vision-grounded coordinate clicking — mapped to true physical pixels.</p>
+        <span class="chap-num">02 · Sees like you do</span>
+        <h2>Finds the <em>exact</em> button on screen.</h2>
+        <p>Even in tricky apps where other assistants get stuck, Oziel looks at your screen, highlights what it sees, and clicks the right button accurately — even on scaled or busy displays.</p>
       </article>
 
       <article class="chap" data-chap="2">
-        <span class="chap-num">03 · Parallel DAG chains</span>
-        <h2>Ask once. Run <em>together</em>.</h2>
-        <p>Independent actions execute at the same time in waves while dependent steps wait cleanly. If a prerequisite fails or needs approval, downstream steps stop automatically.</p>
+        <span class="chap-num">03 · Faster multitasking</span>
+        <h2>Ask once. Handle it <em>together</em>.</h2>
+        <p>Independent tasks run side-by-side instead of one by one. Steps that depend on each other wait politely — and stop immediately if anything needs your approval.</p>
       </article>
 
       <article class="chap" data-chap="3">
-        <span class="chap-num">04 · Reversible safety</span>
+        <span class="chap-num">04 · Built-in safety net</span>
         <h2>Every delete can be <em>undone</em>.</h2>
-        <p>Wildcard wipes are blocked. Ambiguous matches pause and list exact files. Every delete quarantines into an undoable Trash manifest on your PC — and you can restore it from your phone in one tap.</p>
+        <p>Oziel refuses to wipe whole folders blindly. When a name matches more than one file, it pauses and asks. Every removed file goes to a safe Trash you can restore from your phone in one tap.</p>
       </article>
     </div>
 
@@ -377,10 +540,10 @@
       <div class="orb-stage">
         <canvas id="stageOrb" class="stage-orb" aria-hidden="true"></canvas>
         <div class="stage-readout">
-          <div id="stageTitle" class="stage-title">Ed25519 · X25519 · Passkey</div>
+          <div id="stageTitle" class="stage-title">No email. No passwords.</div>
           <div id="stageDetail" class="stage-detail">
-            <b>✓</b> Blind Cloudflare Durable Object relay routes opaque frames only.<br>
-            <b>✓</b> Optional R2 backups are encrypted locally before upload.
+            <b>✓</b> Only your paired devices can reach your computer.<br>
+            <b>✓</b> Backups are locked privately on your laptop before leaving.
           </div>
         </div>
       </div>
@@ -403,20 +566,13 @@
         <tbody>
           <tr>
             <td>Price</td>
-            <td class="oz"><strong>Free (BYOK free tier)</strong></td>
-            <td>$100–$500 / mo</td>
+            <td class="oz"><strong>Free</strong></td>
+            <td>ChatGPT Pro / Business</td>
             <td>Pro / Max / Ultra / Team</td>
             <td>SuperGrok / Premium / Ultra</td>
           </tr>
           <tr>
-            <td>Weekly allowance</td>
-            <td class="oz"><strong>$0 while listening</strong></td>
-            <td>2.7–25 hrs / wk (shared)</td>
-            <td>Shared plan quota</td>
-            <td>Shared plan quota</td>
-          </tr>
-          <tr>
-            <td>Computer it runs</td>
+            <td>Runs on</td>
             <td class="oz"><strong>Your real Windows PC</strong></td>
             <td>Your desktop</td>
             <td>Cloud VM</td>
@@ -437,8 +593,8 @@
             <td>Mobile app, Slack, web</td>
           </tr>
           <tr>
-            <td>Plaintext on relay</td>
-            <td class="oz"><strong>Never (E2EE + R2 blob)</strong></td>
+            <td>Privacy</td>
+            <td class="oz"><strong>Private — locked on your PC</strong></td>
             <td>Cloud processed</td>
             <td>Cloud processed</td>
             <td>Cloud processed</td>
@@ -474,75 +630,195 @@
     prog.style.width = max > 0 ? `${Math.min(100, (window.scrollY / max) * 100)}%` : "0%";
   }, { passive: true });
 
-  // Interactive E2EE tunnel flows
-  const FLOWS = {
-    peek: {
-      phone: "“Send me a <em>sharp screenshot</em>.”",
-      pMeta: "Passkey unlocked · WebCrypto ready",
-      pc: "1920px frame captured &amp; <em>sealed</em>.",
-      cMeta: "✓ 142 KB delivered · logged locally",
-    },
-    click: {
-      phone: "“Click <em>Export PDF</em> in the canvas app.”",
-      pMeta: "Vision fallback armed · DPI v2",
-      pc: "Set-of-Mark #07 matched &amp; <em>clicked</em>.",
-      cMeta: "✓ 96% confidence · physical pixels",
-    },
-    chain: {
-      phone: "“Check battery, pause music, <em>lock up</em>.”",
-      pMeta: "2 parallel waves dispatched",
-      pc: "Wave 1 done → workstation <em>locked</em>.",
-      cMeta: "✓ 119/119 guardrails verified",
-    },
-    undo: {
-      phone: "“Undo that <em>last delete</em>.”",
-      pMeta: "Trash manifest requested",
-      pc: "Exact file restored from <em>Oziel Trash</em>.",
-      cMeta: "✓ Never overwrites newer files",
-    },
-  };
-  const phoneLine = document.getElementById("phoneLine");
-  const phoneMeta = document.getElementById("phoneMeta");
-  const pcLine = document.getElementById("pcLine");
-  const pcMeta = document.getElementById("pcMeta");
+  // Interactive visual mockups (show real UI, not text summaries)
+  const phoneMock = document.getElementById("phoneMock");
+  const pcMock = document.getElementById("pcMock");
+  const pcBarTag = document.getElementById("pcBarTag");
+  let draftTrashed = false;
+
+  function renderMock(key) {
+    phoneMock.classList.remove("fade-in");
+    pcMock.classList.remove("fade-in");
+    void phoneMock.offsetWidth;
+
+    if (key === "peek") {
+      pcBarTag.textContent = "SHARP VIEW";
+      phoneMock.innerHTML = `
+        <div class="m-phone-head"><span>Oziel Remote</span><span class="m-pill">● Online</span></div>
+        <div class="m-shot">
+          <div class="m-shot-line"></div>
+          <div class="m-shot-line ok"></div>
+          <div class="m-shot-line am"></div>
+          <div class="m-shot-line" style="width:82%"></div>
+          <div class="m-shot-cap"><span>Work check · Done</span><span>HD</span></div>
+        </div>
+        <div class="term-line" style="font-size:10px;"><span class="ok">✓</span> Live screenshot arrived</div>
+        <div class="m-btn-row">
+          <button class="m-btn primary" data-repeek>Peek again</button>
+          <button class="m-btn">Lock PC</button>
+        </div>`;
+      pcMock.innerHTML = `
+        <div class="win-frame">
+          <div class="win-titlebar"><span>Your Desktop — Progress</span><div class="win-ctrl"><i></i><i></i><i></i></div></div>
+          <div class="win-content">
+            <div class="reticle"></div>
+            <span class="reticle-tag">CAPTURED</span>
+            <div class="term-line"><span class="dim">Task</span> Check latest build</div>
+            <div class="term-line"><span class="ok">.....................................</span></div>
+            <div class="term-line"><span class="ok">All checks passed</span> <span class="dim">· 8s</span></div>
+            <div class="term-line"><span class="am">→</span> Sent privately to your phone</div>
+          </div>
+          <div class="taskbar"><span>Windows · Oziel</span><span>13:24</span></div>
+        </div>`;
+      const re = phoneMock.querySelector("[data-repeek]");
+      if (re) re.addEventListener("click", () => renderMock("peek"));
+    } else if (key === "click") {
+      pcBarTag.textContent = "SMART CLICK";
+      phoneMock.innerHTML = `
+        <div class="m-phone-head"><span>Screen Click</span><span class="m-pill amber">Found</span></div>
+        <div class="m-shot">
+          <div style="display:flex;justify-content:space-between;align-items:center;">
+            <span style="color:#F7F2E8;">Target: Export PDF</span>
+            <span style="background:var(--amber);color:#111;padding:1px 6px;border-radius:4px;font-weight:700;">#07</span>
+          </div>
+          <div class="m-shot-cap"><span>Matched on screen</span><span>Ready</span></div>
+        </div>
+        <div class="term-line" style="font-size:10px;"><span class="ok">✓</span> Clicked Export PDF accurately</div>
+        <div class="m-btn-row">
+          <button class="m-btn primary">Done</button>
+          <button class="m-btn">Stop</button>
+        </div>`;
+      pcMock.innerHTML = `
+        <div class="win-frame">
+          <div class="win-titlebar"><span>Design App</span><div class="win-ctrl"><i></i><i></i><i></i></div></div>
+          <div class="win-content">
+            <div class="canvas-app">
+              <div class="ca-side">
+                <div class="ca-tool" style="width:80%"></div>
+                <div class="ca-tool" style="width:65%"></div>
+                <div class="ca-tool" style="width:90%"></div>
+                <div class="ca-tool" style="width:55%"></div>
+              </div>
+              <div class="ca-main">
+                <div class="ca-toolbar">
+                  <div class="ca-btn">Share</div>
+                  <div class="ca-btn target"><span class="som-tag">#07</span>Export PDF</div>
+                </div>
+                <div class="ca-ripple"></div>
+                <svg class="ca-cursor" viewBox="0 0 24 24" fill="#F7F2E8" stroke="#111110" stroke-width="1.5"><path d="M4 3l16 9-7 2-3 7z"/></svg>
+                <div class="ca-doc">
+                  <div class="m-shot-line" style="width:52%;height:7px;"></div>
+                  <div class="m-shot-line" style="width:84%;"></div>
+                  <div class="m-shot-line am" style="width:62%;"></div>
+                  <div class="m-shot-line" style="width:74%;"></div>
+                </div>
+              </div>
+            </div>
+          </div>
+          <div class="taskbar"><span>Found button visually</span><span>Ready</span></div>
+        </div>`;
+    } else if (key === "chain") {
+      pcBarTag.textContent = "MULTI-TASK";
+      phoneMock.innerHTML = `
+        <div class="m-phone-head"><span>Tasks Running</span><span class="m-pill">2 Steps</span></div>
+        <div class="file-list">
+          <div class="file-row"><span>Battery</span><small style="color:var(--ok-bright)">78% ✓</small></div>
+          <div class="file-row"><span>Music</span><small style="color:var(--ok-bright)">paused ✓</small></div>
+          <div class="file-row"><span>Sound</span><small style="color:var(--ok-bright)">muted ✓</small></div>
+          <div class="file-row"><span>Screen</span><small style="color:var(--amber-glow)">locked ✓</small></div>
+        </div>
+        <div class="m-btn-row">
+          <button class="m-btn primary" data-replay>Replay</button>
+          <button class="m-btn">Stop</button>
+        </div>`;
+      pcMock.innerHTML = `
+        <div class="win-frame">
+          <div class="win-titlebar"><span>Oziel · Running Together</span><div class="win-ctrl"><i></i><i></i><i></i></div></div>
+          <div class="win-content" style="justify-content:center;">
+            <div class="wave-grid">
+              <div class="wave-card"><span>At once</span><strong>Battery 78%</strong><div class="wave-prog"><i></i></div></div>
+              <div class="wave-card"><span>At once</span><strong>Pause Spotify</strong><div class="wave-prog"><i></i></div></div>
+              <div class="wave-card"><span>At once</span><strong>Mute Audio</strong><div class="wave-prog"><i></i></div></div>
+            </div>
+            <div class="wave-join">↓ all 3 finished together</div>
+            <div class="wave-final"><span><strong>Next ·</strong> Lock Windows</span><span style="color:var(--ok-bright);font-family:var(--mono);font-size:10px;">DONE</span></div>
+          </div>
+          <div class="taskbar"><span>No clashing clicks</span><span>All good</span></div>
+        </div>`;
+      const rp = phoneMock.querySelector("[data-replay]");
+      if (rp) rp.addEventListener("click", () => renderMock("chain"));
+    } else {
+      pcBarTag.textContent = "SAFE TRASH";
+      phoneMock.innerHTML = `
+        <div class="m-phone-head"><span>${draftTrashed ? "Oziel Trash" : "Paused"}</span><span class="m-pill ${draftTrashed ? "" : "amber"}">${draftTrashed ? "Can Undo" : "3 Matched"}</span></div>
+        <div class="m-shot">
+          <span style="color:#F7F2E8;font-size:10.5px;">${draftTrashed ? "invoice_draft.pdf moved to safe Trash." : "“invoice” matched 3 files. Nothing was deleted yet."}</span>
+          <div class="m-shot-cap"><span>Downloads</span><span>${draftTrashed ? "Restorable" : "Asks first"}</span></div>
+        </div>
+        <div class="m-btn-row">
+          <button class="m-btn primary" data-del>${draftTrashed ? "Undo Restore" : "Delete draft"}</button>
+          <button class="m-btn" data-keep>Keep all</button>
+        </div>`;
+      pcMock.innerHTML = `
+        <div class="win-frame">
+          <div class="win-titlebar"><span>Downloads · Safety Check</span><div class="win-ctrl"><i></i><i></i><i></i></div></div>
+          <div class="win-content">
+            <div class="file-list">
+              <div class="file-row"><span>invoice_jan.pdf</span><small>safe</small></div>
+              <div class="file-row ${draftTrashed ? "trashed" : "warn"}"><span>invoice_draft.pdf</span><small>${draftTrashed ? "in Trash" : "chosen"}</small></div>
+              <div class="file-row"><span>invoice_final.pdf</span><small>safe</small></div>
+            </div>
+            <div class="term-line" style="font-size:10px;margin-top:auto;">
+              ${draftTrashed ? '<span class="ok">✓</span> Saved to Trash — tap Undo Restore anytime' : '<span class="am">!</span> Stopped so nothing else gets deleted'}
+            </div>
+          </div>
+          <div class="taskbar"><span>Never wipes folders</span><span>Undo ready</span></div>
+        </div>`;
+      const db = phoneMock.querySelector("[data-del]");
+      const kb = phoneMock.querySelector("[data-keep]");
+      if (db) db.addEventListener("click", () => { draftTrashed = !draftTrashed; renderMock("undo"); });
+      if (kb) kb.addEventListener("click", () => { draftTrashed = false; renderMock("undo"); });
+    }
+
+    phoneMock.classList.add("fade-in");
+    pcMock.classList.add("fade-in");
+  }
 
   document.querySelectorAll(".bpill").forEach((btn) => {
     btn.addEventListener("click", () => {
       document.querySelectorAll(".bpill").forEach((b) => b.classList.remove("active"));
       btn.classList.add("active");
-      const f = FLOWS[btn.dataset.flow] || FLOWS.peek;
-      phoneLine.innerHTML = f.phone;
-      phoneMeta.textContent = f.pMeta;
-      pcLine.innerHTML = f.pc;
-      pcMeta.textContent = f.cMeta;
+      draftTrashed = false;
+      renderMock(btn.dataset.flow || "peek");
     });
   });
+  renderMock("peek");
 
   // Scroll-linked chapter observer driving the sticky orb stage
   const STAGES = [
     {
       state: "online",
       scale: 1.0,
-      title: "Ed25519 · X25519 · Passkey",
-      detail: "<b>✓</b> Blind Cloudflare Durable Object relay routes opaque frames only.<br><b>✓</b> Optional R2 backups are encrypted locally before upload.",
+      title: "No email. No passwords.",
+      detail: "<b>✓</b> Only your paired devices can reach your computer.<br><b>✓</b> Backups are locked privately on your laptop before leaving.",
     },
     {
       state: "listening",
       scale: 1.08,
-      title: "DPI v2 · Set-of-Mark · Vision",
-      detail: "<b>✓</b> Strict UIA → broad Electron/canvas UIA → Gemini coordinate grounding.<br><b>✓</b> DWM exact bounds + PrintWindow fallback for occluded apps.",
+      title: "Sees buttons, not just text.",
+      detail: "<b>✓</b> Looks at your screen to hit tricky buttons accurately.<br><b>✓</b> Works even when apps are scaled or tucked behind windows.",
     },
     {
       state: "idle",
       scale: 0.96,
-      title: "Concurrent Tools · DAG Waves",
-      detail: "<b>✓</b> Independent actions run simultaneously in parallel waves.<br><b>✓</b> UI-focus steps serialize cleanly behind a single lock.",
+      title: "One request, many tasks.",
+      detail: "<b>✓</b> Runs unrelated tasks side-by-side to save time.<br><b>✓</b> Waits safely before clicking so nothing collides.",
     },
     {
       state: "online",
       scale: 1.04,
-      title: "Go-Phrase Gate · Undoable Trash",
-      detail: "<b>✓</b> Bare wildcards blocked; ambiguous matches stop and ask.<br><b>✓</b> Every delete saves a manifest so undo restores every file.",
+      title: "Safe deletes with easy undo.",
+      detail: "<b>✓</b> Pauses and asks whenever a file name matches more than one item.<br><b>✓</b> Restore anything from your phone in one tap.",
     },
   ];
   const stageOrbEl = document.getElementById("stageOrb");
