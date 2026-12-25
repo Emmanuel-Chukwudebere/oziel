@@ -135,6 +135,19 @@
   .sess-input { flex: 1; min-width: 140px; height: 34px; border-radius: var(--r-md); border: 1px solid var(--hair); background: var(--surface); color: var(--cream); padding: 0 10px; font-size: 12px; }
   .sess-btn { height: 34px; padding: 0 12px; border-radius: var(--r-md); border: 1px solid var(--hair); background: var(--surface-raised); color: var(--cream); font-size: 12px; font-weight: 500; cursor: pointer; }
   .sess-btn.primary { border-color: var(--accent-line); color: var(--accent); background: var(--accent-soft); }
+  .sess-start { display: flex; gap: var(--s-2); }
+  .approval-card {
+    display: none;
+    padding: var(--s-4);
+    border-radius: var(--r-md);
+    border: 1px solid var(--accent-line);
+    background: var(--accent-soft);
+    flex-direction: column;
+    gap: var(--s-2);
+  }
+  .approval-card.show { display: flex; }
+  .approval-msg { font-size: 13px; color: var(--cream); line-height: 1.45; }
+  .approval-actions { display: flex; gap: var(--s-2); }
 
   .pair-banner {
     display: none;
@@ -160,6 +173,15 @@
   <div id="pairBanner" class="pair-banner">
     This browser isn't paired to a laptop yet. <a href="/pair/">Pair in 10 seconds</a> — zero email required.
   </div>
+
+  <section id="approvalCard" class="approval-card" aria-live="polite">
+    <span class="overline" style="color:var(--accent);">Action Needs Approval</span>
+    <div id="approvalMsg" class="approval-msg"></div>
+    <div class="approval-actions">
+      <button id="approvalYes" class="sess-btn primary" type="button">Approve</button>
+      <button id="approvalNo" class="sess-btn" type="button">Cancel</button>
+    </div>
+  </section>
 
   <section class="orb-stage">
     <canvas id="remoteOrb" class="orb-canvas sm" aria-hidden="true"></canvas>
@@ -224,6 +246,10 @@
       <span class="overline">Coding Sessions</span>
       <button id="sessRefresh" class="sess-btn" type="button">Refresh</button>
     </div>
+    <div class="sess-start">
+      <input id="sessNewCmd" class="sess-input" type="text" placeholder="Run a command or coding task…">
+      <button id="sessStartBtn" class="sess-btn primary" type="button">Start</button>
+    </div>
     <div id="sessionList" class="feed">
       <p class="empty">Active terminal and coding runs on your laptop show up here. You can reply, pause, or take over from your phone.</p>
     </div>
@@ -267,6 +293,13 @@
   const historyList = document.getElementById("historyList");
   const sessionList = document.getElementById("sessionList");
   const sessRefresh = document.getElementById("sessRefresh");
+  const sessNewCmd = document.getElementById("sessNewCmd");
+  const sessStartBtn = document.getElementById("sessStartBtn");
+  const approvalCard = document.getElementById("approvalCard");
+  const approvalMsg = document.getElementById("approvalMsg");
+  const approvalYes = document.getElementById("approvalYes");
+  const approvalNo = document.getElementById("approvalNo");
+  let pendingApprovalId = null;
 
   function esc(s) {
     return String(s || "").replace(/[&<>"']/g, (c) => (
@@ -278,23 +311,26 @@
     if (!sessionList) return;
     const list = Array.isArray(sessions) ? sessions : [];
     if (!list.length) {
-      sessionList.innerHTML = `<p class="empty">No active sessions right now. Start one on your laptop and control it here.</p>`;
+      sessionList.innerHTML = `<p class="empty">No active sessions right now. Start one above or on your laptop.</p>`;
       return;
     }
     sessionList.innerHTML = list.map((s) => {
+      const sid = s.session_id || s.id || "";
       const wait = s.status === "needs_input";
-      const tail = (s.tail || []).slice(-3).join("\n");
+      const isHuman = !!s.human_control;
+      const tail = (s.tail || []).slice(-4).join("\n");
+      const meta = s.elapsed_s != null ? ` · ${s.elapsed_s}s` : "";
       return `
-        <div class="sess-row" data-sid="${esc(s.id)}">
+        <div class="sess-row" data-sid="${esc(sid)}">
           <div class="sess-top">
-            <span class="sess-name">${esc(s.label || s.id)}</span>
-            <span class="sess-badge ${wait ? "wait" : ""}">${esc(s.status || "running")}</span>
+            <span class="sess-name">${esc(s.command || sid)}${esc(meta)}</span>
+            <span class="sess-badge ${wait ? "wait" : ""}">${esc(isHuman ? "you have control" : (s.status || "running"))}</span>
           </div>
           ${tail ? `<pre class="sess-tail">${esc(tail)}</pre>` : ""}
           <div class="sess-actions">
             <input class="sess-input" type="text" placeholder="Reply to session…" data-act="input-box">
             <button class="sess-btn primary" type="button" data-act="send">Send</button>
-            <button class="sess-btn" type="button" data-act="take_over">${s.owner === "human" ? "Yield" : "Take over"}</button>
+            <button class="sess-btn" type="button" data-act="take_over">${isHuman ? "Resume Oziel" : "Take over"}</button>
             <button class="sess-btn" type="button" data-act="stop">Stop</button>
           </div>
         </div>`;
@@ -310,8 +346,8 @@
         box.value = "";
       });
       row.querySelector('[data-act="take_over"]')?.addEventListener("click", (e) => {
-        const isYield = e.currentTarget.textContent === "Yield";
-        sendCmd({ type: isYield ? "session.yield" : "session.take_over", session_id: sid });
+        const isResume = e.currentTarget.textContent === "Resume Oziel";
+        sendCmd({ type: isResume ? "session.take_over" : "session.yield", session_id: sid });
       });
       row.querySelector('[data-act="stop"]')?.addEventListener("click", () => {
         sendCmd({ type: "session.stop", session_id: sid });
@@ -420,8 +456,12 @@
           renderHistory(msg);
         } else if (msg.type === "sessions" || msg.type === "session.list") {
           renderSessions(msg.sessions || []);
-        } else if (msg.type === "session.update") {
+        } else if (msg.type === "session.status" || msg.type === "session.started" || msg.type === "session.stopped" || msg.type === "session.yield_result" || msg.type === "session.take_over_result") {
           sendCmd({ type: "session.list" });
+        } else if (msg.type === "approval.request") {
+          pendingApprovalId = msg.id || msg.request_id || "latest";
+          approvalMsg.textContent = msg.summary || msg.text || "Confirm this action on your laptop?";
+          approvalCard.classList.add("show");
         } else if (msg.type === "eyes.frame_meta") {
           shotMeta.textContent = `${msg.window || "screen"} · ${msg.size_kb || "?"} KB`;
         } else if (msg.type === "notice") {
@@ -444,6 +484,26 @@
 
   if (sessRefresh) {
     sessRefresh.addEventListener("click", () => sendCmd({ type: "session.list" }));
+  }
+  if (sessStartBtn && sessNewCmd) {
+    sessStartBtn.addEventListener("click", () => {
+      const cmd = (sessNewCmd.value || "").trim();
+      if (!cmd) return;
+      sendCmd({ type: "session.start", command: cmd });
+      sessNewCmd.value = "";
+    });
+  }
+  if (approvalYes) {
+    approvalYes.addEventListener("click", () => {
+      sendCmd({ type: "approval.respond", id: pendingApprovalId, approved: true });
+      approvalCard.classList.remove("show");
+    });
+  }
+  if (approvalNo) {
+    approvalNo.addEventListener("click", () => {
+      sendCmd({ type: "approval.respond", id: pendingApprovalId, approved: false });
+      approvalCard.classList.remove("show");
+    });
   }
 
   let streaming = false;
