@@ -98,6 +98,7 @@ class CloudBlobSync:
         headers = {
             **sign_headers(self.auth, "PUT", path, sealed),
             "Content-Type": "application/octet-stream",
+            "User-Agent": "Oziel-Client/1.0",
         }
         r = requests.put(self.relay_http + path, data=sealed, headers=headers, timeout=30)
         r.raise_for_status()
@@ -107,7 +108,7 @@ class CloudBlobSync:
         key = derive_backup_key(self.auth)
         host_id = self.auth.host_fingerprint
         path = f"/v1/blob/{host_id}/{blob_name}"
-        headers = sign_headers(self.auth, "GET", path)
+        headers = {**sign_headers(self.auth, "GET", path), "User-Agent": "Oziel-Client/1.0"}
         r = requests.get(self.relay_http + path, headers=headers, timeout=30)
         r.raise_for_status()
         plain = open_blob(r.content, key, aad=path.encode("utf-8"))
@@ -116,7 +117,7 @@ class CloudBlobSync:
     def list_blobs(self) -> list[dict]:
         host_id = self.auth.host_fingerprint
         path = f"/v1/blob/{host_id}"
-        headers = sign_headers(self.auth, "GET", path)
+        headers = {**sign_headers(self.auth, "GET", path), "User-Agent": "Oziel-Client/1.0"}
         r = requests.get(self.relay_http + path, headers=headers, timeout=20)
         r.raise_for_status()
         return list(r.json().get("blobs", []))

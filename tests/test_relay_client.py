@@ -1,0 +1,62 @@
+import asyncio
+import json
+from pathlib import Path
+from unittest.mock import patch
+
+import websockets
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
+
+from oziel import daemon, hands, pairing, relay_client, secrets
+
+
+def test_relay_bridge_connects_and_replies_e2ee(tmp_path: Path):
+    mem = {}
+
+    async def _run():
+        import base64
+        with patch.object(secrets, "get_secret", side_effect=lambda k: mem.get(k)), \
+             patch.object(secrets, "set_secret", side_effect=lambda k, v: mem.__setitem__(k, v)), \
+             patch.object(secrets, "_protect", side_effect=lambda b: base64.b64encode(b).decode()), \
+             patch.object(secrets, "_unprotect", side_effect=lambda s: base64.b64decode(s)), \
+             patch.object(hands._Apps, "_refresh", lambda self: self.ready.set()):
+            auth = pairing.DeviceAuth(devices_path=tmp_path / "devices.json")
+            offer = auth.create_pairing_offer()
+            c_priv = X25519PrivateKey.generate()
+            c_pub = c_priv.public_key().public_bytes(
+                encoding=serialization.Encoding.Raw,
+                format=serialization.PublicFormat.Raw,
+            )
+            auth.initiate_pairing(offer["pairing_id"], offer["short_code"], pairing._b64u(c_pub), "Phone")
+            approved = auth.approve_pairing(offer["pairing_id"])
+            host_eph = pairing._b64u_decode(offer["payload"]["eph"])
+            shared = c_priv.exchange(pairing.X25519PublicKey.from_public_bytes(host_eph))
+            _sas, sess_key = pairing._derive_sas_and_key(shared, host_eph, c_pub, offer["pairing_id"])
+            client_cipher = pairing.E2EECipher(sess_key, role="client")
+
+            hub = daemon.OzielHub(
+                auth=auth,
+                audit=daemon.AuditLog(tmp_path / "audit.jsonl"),
+                hand=hands.Hands(),
+            )
+            got_reply = {}
+
+            async def fake_relay(ws):
+                # Relay sends encrypted ping from phone to host
+                env = client_cipher.encrypt(json.dumps({"type": "ping"}).encode("utf-8"))
+                await ws.send(json.dumps(env))
+                raw = await asyncio.wait_for(ws.recv(), timeout=3.0)
+                pt = client_cipher.decrypt(json.loads(raw))
+                got_reply.update(json.loads(pt.decode("utf-8")))
+
+            async with websockets.serve(fake_relay, "127.0.0.1", 0) as srv:
+                port = srv.sockets[0].getsockname()[1]
+                bridge = relay_client.RelayBridge(
+                    hub,
+                    relay_url=f"ws://127.0.0.1:{port}",
+                    device_id=approved["device_id"],
+                )
+                await bridge._connect_once()
+                assert got_reply["type"] == "pong"
+
+    asyncio.run(_run())

@@ -6,6 +6,10 @@ __pycache__/
 *.pyc
 .venv/
 
+# Node / build outputs
+relay/node_modules/
+relay/dist/
+
 # Spike artifacts
 spike/out/
 media/
