@@ -1,5 +1,5 @@
-const CACHE = "oziel-shell-v1";
-const SHELL = ["/", "/remote/", "/pair/", "/crypto.js", "/manifest.webmanifest"];
+const CACHE = "oziel-shell-v2";
+const SHELL = ["/", "/remote/", "/pair/", "/styles.css", "/orb.js", "/crypto.js", "/manifest.webmanifest"];
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
