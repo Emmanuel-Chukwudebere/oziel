@@ -1328,7 +1328,7 @@ class Hands:
         # First check if a matching window is already open so we never spawn
         # duplicate File Explorer ("Documents") windows via explorer.exe fallback.
         existing = _find_window(name)
-        if existing and existing[2].lower() != "explorer":
+        if existing:
             front = keys.focus(existing[0])
             return {"ok": True, "verified": True, "already_open": True,
                     "opened": existing[1], "window": existing[1], "in_front": front}

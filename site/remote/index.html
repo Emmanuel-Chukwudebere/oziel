@@ -117,6 +117,25 @@
     margin-bottom: var(--s-1);
   }
 
+  .sess-row {
+    display: flex;
+    flex-direction: column;
+    gap: var(--s-2);
+    padding: var(--s-3);
+    border-radius: var(--r-md);
+    border: 1px solid var(--hair);
+    background: var(--bg);
+  }
+  .sess-top { display: flex; align-items: center; justify-content: space-between; gap: var(--s-2); }
+  .sess-name { font-size: 13px; font-weight: 600; color: var(--cream); }
+  .sess-badge { font-family: var(--mono); font-size: 10px; text-transform: uppercase; padding: 2px 7px; border-radius: 999px; border: 1px solid var(--hair); color: var(--muted); }
+  .sess-badge.wait { color: var(--accent); border-color: var(--accent-line); background: var(--accent-soft); }
+  .sess-tail { font-family: var(--mono); font-size: 11px; color: var(--muted); white-space: pre-wrap; max-height: 76px; overflow: hidden; margin: 0; }
+  .sess-actions { display: flex; gap: var(--s-2); flex-wrap: wrap; }
+  .sess-input { flex: 1; min-width: 140px; height: 34px; border-radius: var(--r-md); border: 1px solid var(--hair); background: var(--surface); color: var(--cream); padding: 0 10px; font-size: 12px; }
+  .sess-btn { height: 34px; padding: 0 12px; border-radius: var(--r-md); border: 1px solid var(--hair); background: var(--surface-raised); color: var(--cream); font-size: 12px; font-weight: 500; cursor: pointer; }
+  .sess-btn.primary { border-color: var(--accent-line); color: var(--accent); background: var(--accent-soft); }
+
   .pair-banner {
     display: none;
     padding: var(--s-4);
@@ -202,6 +221,16 @@
 
   <section class="panel">
     <div class="panel-head">
+      <span class="overline">Coding Sessions</span>
+      <button id="sessRefresh" class="sess-btn" type="button">Refresh</button>
+    </div>
+    <div id="sessionList" class="feed">
+      <p class="empty">Active terminal and coding runs on your laptop show up here. You can reply, pause, or take over from your phone.</p>
+    </div>
+  </section>
+
+  <section class="panel">
+    <div class="panel-head">
       <span class="overline">History &amp; Activity</span>
       <span class="font-mono" style="font-size:11px;color:var(--muted);">Private backup</span>
     </div>
@@ -236,6 +265,59 @@
   const shotEmpty = document.getElementById("shotEmpty");
   const shotMeta = document.getElementById("shotMeta");
   const historyList = document.getElementById("historyList");
+  const sessionList = document.getElementById("sessionList");
+  const sessRefresh = document.getElementById("sessRefresh");
+
+  function esc(s) {
+    return String(s || "").replace(/[&<>"']/g, (c) => (
+      { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]
+    ));
+  }
+
+  function renderSessions(sessions) {
+    if (!sessionList) return;
+    const list = Array.isArray(sessions) ? sessions : [];
+    if (!list.length) {
+      sessionList.innerHTML = `<p class="empty">No active sessions right now. Start one on your laptop and control it here.</p>`;
+      return;
+    }
+    sessionList.innerHTML = list.map((s) => {
+      const wait = s.status === "needs_input";
+      const tail = (s.tail || []).slice(-3).join("\n");
+      return `
+        <div class="sess-row" data-sid="${esc(s.id)}">
+          <div class="sess-top">
+            <span class="sess-name">${esc(s.label || s.id)}</span>
+            <span class="sess-badge ${wait ? "wait" : ""}">${esc(s.status || "running")}</span>
+          </div>
+          ${tail ? `<pre class="sess-tail">${esc(tail)}</pre>` : ""}
+          <div class="sess-actions">
+            <input class="sess-input" type="text" placeholder="Reply to session…" data-act="input-box">
+            <button class="sess-btn primary" type="button" data-act="send">Send</button>
+            <button class="sess-btn" type="button" data-act="take_over">${s.owner === "human" ? "Yield" : "Take over"}</button>
+            <button class="sess-btn" type="button" data-act="stop">Stop</button>
+          </div>
+        </div>`;
+    }).join("");
+
+    sessionList.querySelectorAll(".sess-row").forEach((row) => {
+      const sid = row.dataset.sid;
+      const box = row.querySelector('[data-act="input-box"]');
+      row.querySelector('[data-act="send"]')?.addEventListener("click", () => {
+        const text = (box?.value || "").trim();
+        if (!text) return;
+        sendCmd({ type: "session.input", session_id: sid, text });
+        box.value = "";
+      });
+      row.querySelector('[data-act="take_over"]')?.addEventListener("click", (e) => {
+        const isYield = e.currentTarget.textContent === "Yield";
+        sendCmd({ type: isYield ? "session.yield" : "session.take_over", session_id: sid });
+      });
+      row.querySelector('[data-act="stop"]')?.addEventListener("click", () => {
+        sendCmd({ type: "session.stop", session_id: sid });
+      });
+    });
+  }
 
   function setStatus(label, cls = "", orbState = "offline") {
     connText.textContent = label;
@@ -304,6 +386,7 @@
       orbLabel.textContent = "Waiting for Laptop";
       sendCmd({ type: "hello", last_seq: 0 });
       sendCmd({ type: "history.get", limit: 20 });
+      sendCmd({ type: "session.list" });
     };
 
     ws.onmessage = async (ev) => {
@@ -335,6 +418,10 @@
         if (msg.type === "history") {
           cacheHistoryLocal(msg);
           renderHistory(msg);
+        } else if (msg.type === "sessions" || msg.type === "session.list") {
+          renderSessions(msg.sessions || []);
+        } else if (msg.type === "session.update") {
+          sendCmd({ type: "session.list" });
         } else if (msg.type === "eyes.frame_meta") {
           shotMeta.textContent = `${msg.window || "screen"} · ${msg.size_kb || "?"} KB`;
         } else if (msg.type === "notice") {
@@ -354,6 +441,10 @@
   document.querySelectorAll(".act[data-cmd]").forEach((btn) => {
     btn.addEventListener("click", () => sendCmd({ type: btn.dataset.cmd }));
   });
+
+  if (sessRefresh) {
+    sessRefresh.addEventListener("click", () => sendCmd({ type: "session.list" }));
+  }
 
   let streaming = false;
   const streamBtn = document.getElementById("streamBtn");
