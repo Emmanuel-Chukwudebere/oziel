@@ -24,11 +24,7 @@
       "tag": "v1",
       "new_sqlite_classes": ["OzielRoom"]
     }
-  ],
-  "r2_buckets": [
-    {
-      "binding": "BLOBS",
-      "bucket_name": "oziel-encrypted-blobs"
-    }
   ]
+  // Uncomment after enabling R2 in Cloudflare Dashboard and creating the bucket:
+  // ,"r2_buckets": [{ "binding": "BLOBS", "bucket_name": "oziel-encrypted-blobs" }]
 }

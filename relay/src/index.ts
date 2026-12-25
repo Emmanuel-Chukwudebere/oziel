@@ -12,7 +12,7 @@ import { DurableObject } from "cloudflare:workers";
 
 export interface Env {
   ROOM_DO: DurableObjectNamespace<OzielRoom>;
-  BLOBS: R2Bucket;
+  BLOBS?: R2Bucket;
   ALLOWED_ORIGIN: string;
 }
 
@@ -216,6 +216,9 @@ export default {
     // Encrypted R2 blob list: GET /v1/blob/:hostId
     const listMatch = path.match(/^\/v1\/blob\/([a-f0-9]{16})$/);
     if (listMatch && request.method === "GET") {
+      if (!env.BLOBS) {
+        return jsonResponse({ ok: false, error: "R2 storage not enabled yet on this relay" }, 503, cors);
+      }
       const hostId = listMatch[1];
       const err = await verifyHostSignature(request, hostId, path, EMPTY_SHA256);
       if (err) return jsonResponse({ ok: false, error: err }, 401, cors);
@@ -233,6 +236,9 @@ export default {
     if (blobMatch) {
       const hostId = blobMatch[1];
       const blobName = blobMatch[2];
+      if (!env.BLOBS) {
+        return jsonResponse({ ok: false, error: "R2 storage not enabled yet on this relay" }, 503, cors);
+      }
       if (!HOST_ID_RE.test(hostId) || !BLOB_NAME_RE.test(blobName)) {
         return jsonResponse({ ok: false, error: "invalid blob path" }, 400, cors);
       }
