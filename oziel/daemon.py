@@ -20,7 +20,7 @@ from typing import Callable
 
 import websockets
 
-from oziel import config, eyes, hands, memory, pairing, secrets
+from oziel import conductor, config, eyes, hands, memory, pairing, secrets
 
 FRAME_PCM_UP = 0x01
 FRAME_PCM_DOWN = 0x02
@@ -97,6 +97,10 @@ class OzielHub:
         self._binary_subscribers: list[Callable[[bytes], None]] = []
         self._on_abort: Callable[[], None] | None = None
         self._on_lock_pc: Callable[[], dict] | None = None
+        self._stream_stop = threading.Event()
+        self._stream_thread: threading.Thread | None = None
+        self.streaming = False
+        self.conductor = conductor.SessionConductor(on_event=self.publish)
 
     def set_handlers(
         self,
@@ -206,6 +210,35 @@ class OzielHub:
             )
             self.audit.append("eyes.capture", source, bool(res.get("ok")), into or "screen")
             return {"type": "eyes.capture_result", **res}
+        if kind == "stream.start":
+            fps = max(1, min(4, int(cmd.get("fps") or 2)))
+            mode = str(cmd.get("mode") or "fast")
+            into = str(cmd.get("into") or "")
+            self.start_stream(fps=fps, mode=mode, into=into)
+            self.audit.append("stream.start", source, True, f"{fps}fps {mode}")
+            return {"type": "ack", "action": "stream.start", "ok": True, "fps": fps}
+        if kind == "stream.stop":
+            self.stop_stream()
+            self.audit.append("stream.stop", source, True, "stopped live view")
+            return {"type": "ack", "action": "stream.stop", "ok": True}
+        if kind == "session.list":
+            return {"type": "sessions", "sessions": self.conductor.list_sessions()}
+        if kind == "session.start":
+            res = self.conductor.start_session(str(cmd.get("command") or ""), cwd=cmd.get("cwd"))
+            self.audit.append("session.start", source, bool(res.get("ok")), str(cmd.get("command") or "")[:100])
+            return {"type": "session.started", **res}
+        if kind == "session.input":
+            res = self.conductor.send_input(str(cmd.get("session_id") or ""), str(cmd.get("text") or ""))
+            self.audit.append("session.input", source, bool(res.get("ok")), str(cmd.get("session_id") or ""))
+            return {"type": "session.input_result", **res}
+        if kind == "session.yield":
+            return {"type": "session.yield_result", **self.conductor.yield_to_human(str(cmd.get("session_id") or ""))}
+        if kind == "session.take_over":
+            return {"type": "session.take_over_result", **self.conductor.take_over(str(cmd.get("session_id") or ""))}
+        if kind == "session.stop":
+            res = self.conductor.stop_session(str(cmd.get("session_id") or ""))
+            self.audit.append("session.stop", source, bool(res.get("ok")), str(cmd.get("session_id") or ""))
+            return {"type": "session.stopped", **res}
         if kind == "tool.abort":
             if self._on_abort:
                 self._on_abort()
@@ -225,6 +258,50 @@ class OzielHub:
             self.publish({"type": "audio.owner", "owner": source})
             return {"type": "ack", "action": "audio.claim", "owner": source}
         return {"type": "error", "error": f"unknown command {kind!r}"}
+
+    def start_stream(self, fps: int = 2, mode: str = "fast", into: str = "", max_seconds: int = 600) -> None:
+        """Opt-in live screen stream (binary 0x03 frames) with 10-minute auto-stop."""
+        self.stop_stream()
+        self._stream_stop.clear()
+        interval = 1.0 / max(1, min(4, int(fps)))
+        self.streaming = True
+
+        def _pump():
+            deadline = time.monotonic() + max_seconds
+            hwnd = None
+            if into:
+                try:
+                    hwnd, _t = self.hands._target(into)
+                except Exception:
+                    hwnd = None
+            try:
+                while not self._stream_stop.is_set() and time.monotonic() < deadline:
+                    t0 = time.monotonic()
+                    try:
+                        img, _rect = eyes.capture_image(hwnd=hwnd, monitor="primary")
+                        jpeg = eyes._compress(img, mode=mode if mode in eyes.MODES else "fast")
+                        meta = {
+                            "window": into or "live",
+                            "size_kb": round(len(jpeg) / 1024),
+                            "live": True,
+                        }
+                        self.publish_screenshot(meta, jpeg)
+                    except Exception:
+                        pass
+                    elapsed = time.monotonic() - t0
+                    self._stream_stop.wait(max(0.05, interval - elapsed))
+            finally:
+                self.streaming = False
+                self.publish({"type": "notice", "text": "live view stopped"})
+
+        self._stream_thread = threading.Thread(target=_pump, daemon=True)
+        self._stream_thread.start()
+
+    def stop_stream(self) -> None:
+        self._stream_stop.set()
+        if self._stream_thread and self._stream_thread.is_alive():
+            self._stream_thread.join(timeout=2.0)
+        self.streaming = False
 
 
 class LocalDaemonServer:

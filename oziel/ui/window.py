@@ -278,6 +278,7 @@ class Api:
         try:
             payload = {
                 "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "profile": memory.load_profile(),
                 "memory": memory.load(),
                 "audit": self.audit.recent(limit=100),
                 "settings": {k: v for k, v in self.cfg.items() if k not in config.SECRET_KEYS},
@@ -286,6 +287,14 @@ class Api:
             return {"ok": True, "size": res.get("size", 0)}
         except Exception as e:
             return {"ok": False, "error": str(e)[:160]}
+
+    def _auto_backup_async(self) -> None:
+        """Silently upload an encrypted history/memory snapshot after sessions."""
+        def _job():
+            res = self.backup_now()
+            if res.get("ok"):
+                print(f"[backup] synced encrypted history ({res.get('size', 0)} bytes)")
+        threading.Thread(target=_job, daemon=True).start()
 
     # ---- key ----
     def save_key(self, key: str) -> dict:
@@ -356,6 +365,10 @@ class Api:
                 "for canvas/icon targets and scroll to scroll any window. To "
                 "capture or send a screenshot, call take_screenshot (save, copy "
                 "to clipboard for Ctrl+V, or send_to_phone=true). "
+                "To send a screenshot or image into a chat app (WhatsApp, Telegram, "
+                "Discord, Slack), ALWAYS call send_image — NEVER type a .png file "
+                "path into the chat box. To record a short video of what is happening, "
+                "call record_clip(seconds=6). "
                 "Multi-step & parallel: call independent tools directly in the "
                 "same turn, OR use run_chain (passing each step's arguments as "
                 "args_json string). NEVER ask permission before looking, reading, "
@@ -690,6 +703,11 @@ class Api:
         if summary:
             memory.add(summary)
             print(f"[memory] saved: {summary[:80]}…")
+        learned = memory.extract_facts(text, key)
+        if learned["user_facts"] or learned["device_facts"]:
+            memory.merge_facts(learned["user_facts"], learned["device_facts"])
+        # Automatically back up encrypted memory + history to Cloudflare R2
+        self._auto_backup_async()
 
     def _timer_rang(self, label: str) -> None:
         self._push_live({"type": "notice", "text": f"⏰ {label}"})
@@ -762,6 +780,7 @@ class Api:
         self._sync_meter()
         self._meter.flush()
         self._wake.stop()
+        self.hub.stop_stream()
         self.relay.stop()
         if self._tray:
             self._tray.stop()

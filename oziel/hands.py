@@ -815,7 +815,7 @@ class Hands:
         into: str = "",
         monitor: str = "primary",
         save: bool = True,
-        copy: bool = False,
+        copy: bool = True,
         send_to_phone: bool = False,
         mode: str = "sharp",
         **_
@@ -861,7 +861,120 @@ class Hands:
                 out["note"] = "no phone connected right now; saved locally" if save else "no phone connected right now"
         return out
 
-    # needs the key without going through the Api class
+    def do_send_image(
+        self,
+        into: str,
+        path: str = "",
+        caption: str = "",
+        submit: bool = True,
+        **_
+    ):
+        """Paste an ACTUAL image (not a file path!) into a chat/app window.
+
+        If path is empty, uses the latest screenshot in Pictures/Oziel (or
+        captures a fresh sharp screenshot). Copies CF_DIB, focuses the window,
+        presses Ctrl+V, optionally types a caption, and presses Enter.
+        """
+        from PIL import Image
+        hwnd, title = self._target(into)
+        if path:
+            img_path = resolve(path)
+            if not img_path.exists():
+                return {"ok": False, "error": f"image not found at {img_path}"}
+            img = Image.open(img_path).convert("RGB")
+            source = str(img_path)
+        else:
+            img, _rect = eyes.capture_image(monitor="primary")
+            source = "fresh_screenshot"
+
+        keys.copy_image_dib(img)
+        if not keys.focus(hwnd):
+            return {"ok": False, "error": f"couldn't focus {title!r} to paste image"}
+        time.sleep(0.25)
+        if not touch.keys_into(hwnd, 0x11, 0x56):  # Ctrl+V
+            return {"ok": False, "error": f"lost focus on {title!r} before pasting"}
+        time.sleep(1.1)  # wait for WhatsApp/Telegram/Discord image preview overlay
+        if caption:
+            touch.type_into(hwnd, caption)
+            time.sleep(0.25)
+        sent = False
+        if submit:
+            sent = touch.keys_into(hwnd, 0x0D)  # Enter
+            time.sleep(0.5)
+        return {
+            "ok": True,
+            "window": title,
+            "source": source,
+            "pasted": True,
+            "sent": bool(sent),
+        }
+
+    def do_record_clip(
+        self,
+        seconds: float = 6.0,
+        into: str = "",
+        fps: int = 10,
+        monitor: str = "primary",
+        **_
+    ):
+        """Record a short H.264 MP4 screen clip (1..30s) using ffmpeg and save
+        it under Pictures/Oziel/Oziel_clip_<stamp>.mp4."""
+        ffmpeg = shutil.which("ffmpeg")
+        if not ffmpeg:
+            return {"ok": False, "error": "ffmpeg is not installed on this PC"}
+        dur = max(1.0, min(30.0, float(seconds)))
+        rate = max(4, min(20, int(fps)))
+        hwnd = None
+        title = "screen"
+        if into:
+            hwnd, title = self._target(into)
+            rect = eyes.window_rect(hwnd)
+            if rect:
+                l, t, r, b = rect
+                w, h = max(2, (r - l) // 2 * 2), max(2, (b - t) // 2 * 2)
+                ox, oy = l, t
+            else:
+                _img, mon = eyes.capture_image(monitor=monitor)
+                ox, oy = mon[0], mon[1]
+                w, h = mon[2] // 2 * 2, mon[3] // 2 * 2
+        else:
+            _img, mon = eyes.capture_image(monitor=monitor)
+            ox, oy = mon[0], mon[1]
+            w, h = mon[2] // 2 * 2, mon[3] // 2 * 2
+
+        folder = _known("pictures") / "Oziel"
+        folder.mkdir(parents=True, exist_ok=True)
+        stamp = time.strftime("%Y%m%d_%H%M%S")
+        out_path = folder / f"Oziel_clip_{stamp}.mp4"
+        cmd = [
+            ffmpeg, "-y",
+            "-f", "gdigrab",
+            "-framerate", str(rate),
+            "-offset_x", str(ox), "-offset_y", str(oy),
+            "-video_size", f"{w}x{h}",
+            "-t", str(dur),
+            "-i", "desktop",
+            "-c:v", "libx264", "-preset", "ultrafast",
+            "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+            str(out_path),
+        ]
+        try:
+            proc = subprocess.run(
+                cmd, capture_output=True, text=True, timeout=dur + 20,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+        except subprocess.TimeoutExpired:
+            return {"ok": False, "error": "video recording timed out"}
+        if proc.returncode != 0 or not out_path.exists():
+            return {"ok": False, "error": (proc.stderr or "ffmpeg failed")[-300:]}
+        return {
+            "ok": True,
+            "window": title,
+            "seconds": dur,
+            "fps": rate,
+            "path": str(out_path),
+            "size_kb": round(out_path.stat().st_size / 1024),
+        }
     @staticmethod
     def _gemini_key():
         return secrets.get_gemini_key()
@@ -1164,6 +1277,17 @@ class Hands:
             raise ValueError(f"nothing at {p}")
         if p.suffix.lower() in _NEVER_OPEN:
             raise ValueError(f"I don't launch {p.suffix} files by voice — use run_command")
+        if p.is_dir():
+            # Reuse an existing Explorer window for this folder instead of spawning duplicates
+            existing = next(
+                (w for w in _windows()
+                 if w[2].lower() == "explorer" and _norm(p.name) in _norm(w[1])),
+                None,
+            )
+            if existing:
+                front = keys.focus(existing[0])
+                return {"ok": True, "opened": p.name, "already_open": True,
+                        "window": existing[1], "in_front": front}
         os.startfile(str(p))
         return {"ok": True, "opened": p.name}
 
@@ -1201,11 +1325,27 @@ class Hands:
 
     # rung 1 — apps
     def do_open_app(self, name: str, **_):
+        # First check if a matching window is already open so we never spawn
+        # duplicate File Explorer ("Documents") windows via explorer.exe fallback.
+        existing = _find_window(name)
+        if existing and existing[2].lower() != "explorer":
+            front = keys.focus(existing[0])
+            return {"ok": True, "verified": True, "already_open": True,
+                    "opened": existing[1], "window": existing[1], "in_front": front}
         app = self.apps.find(name)
         if not app:
             return {"ok": False, "error": f"no app called {name!r} in the Start menu"}
+        existing_app = _find_window(app["name"])
+        if existing_app:
+            front = keys.focus(existing_app[0])
+            return {"ok": True, "verified": True, "already_open": True,
+                    "opened": app["name"], "window": existing_app[1], "in_front": front}
         before = {w[0] for w in _windows()}
-        subprocess.Popen(["explorer.exe", f"shell:AppsFolder\\{app['id']}"])
+        try:
+            os.startfile(f"shell:AppsFolder\\{app['id']}")
+        except OSError:
+            return {"ok": False, "verified": False,
+                    "error": f"couldn't launch {app['name']}"}
         win = None
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline and not win:
@@ -1545,16 +1685,36 @@ TOOLS = [
          "required": ["direction"]}},
     {"name": "take_screenshot",
      "description": (
-         "Capture a screenshot of the screen, monitor, or window. Can save to "
-         "Pictures/Oziel, copy to clipboard for instant Ctrl+V pasting into any "
-         "chat app, and/or send directly to the owner's connected phone."),
+         "Capture a screenshot of the screen, monitor, or window. Saves to "
+         "Pictures/Oziel, copies image to clipboard by default for Ctrl+V, "
+         "and can send directly to the owner's connected phone."),
      "parameters": {"type": "OBJECT", "properties": {
          "into": _s("optional window name; omit for monitor"),
          "monitor": _s("primary, all, or 1-based monitor index"),
          "save": {"type": "BOOLEAN", "description": "save PNG to Pictures/Oziel (default true)"},
-         "copy": {"type": "BOOLEAN", "description": "copy image to clipboard for Ctrl+V (default false)"},
+         "copy": {"type": "BOOLEAN", "description": "copy image to clipboard for Ctrl+V (default true)"},
          "send_to_phone": {"type": "BOOLEAN", "description": "stream screenshot to connected phone (default false)"},
          "mode": {"type": "STRING", "enum": ["fast", "sharp"]}}}},
+    {"name": "send_image",
+     "description": (
+         "Send an ACTUAL image (NOT a file path text!) into a chat app like "
+         "WhatsApp, Telegram, Discord, or Slack using clipboard paste (Ctrl+V). "
+         "If path is omitted, captures a fresh screenshot automatically."),
+     "parameters": {"type": "OBJECT", "properties": {
+         "into": _s("chat window name, e.g. 'WhatsApp', 'Chrome', 'Telegram'"),
+         "path": _s("optional path to an image file; omit for fresh screenshot"),
+         "caption": _s("optional caption text"),
+         "submit": {"type": "BOOLEAN", "description": "press Enter to send (default true)"}},
+         "required": ["into"]}},
+    {"name": "record_clip",
+     "description": (
+         "Record a short MP4 video clip (1 to 30 seconds) of the screen or a "
+         "specific window and save it to Pictures/Oziel."),
+     "parameters": {"type": "OBJECT", "properties": {
+         "seconds": {"type": "NUMBER", "description": "clip length 1-30s (default 6)"},
+         "into": _s("optional window name; omit for full screen"),
+         "fps": {"type": "INTEGER", "description": "frames per second (default 10)"},
+         "monitor": _s("primary, all, or monitor index")}}},
     {"name": "run_chain",
      "description": (
          "Run multiple actions in order or in parallel. Independent steps run at "

@@ -221,3 +221,35 @@ class TestParallelAndChainExecution:
         assert res["ok"] is True
         assert res["source"] == "vision"
         assert "119 passed" in res["text"]
+
+    def test_open_app_reuses_existing_window_without_spawning_explorer(self):
+        h = self._make_hands()
+        with patch.object(hands, "_find_window", return_value=(456, "Google Chrome", "chrome")), \
+             patch.object(hands.keys, "focus", return_value=True) as mock_focus, \
+             patch.object(hands.os, "startfile") as mock_start:
+            res = h.do_open_app("chrome")
+        assert res["ok"] is True
+        assert res["already_open"] is True
+        mock_focus.assert_called_once_with(456)
+        mock_start.assert_not_called()
+
+    def test_send_image_pastes_real_image_not_path(self, tmp_path: Path):
+        h = self._make_hands()
+        img_file = tmp_path / "shot.png"
+        Image.new("RGB", (64, 48), (10, 20, 30)).save(img_file, "PNG")
+        with patch.object(h, "_target", return_value=(789, "WhatsApp")), \
+             patch.object(hands, "resolve", return_value=img_file), \
+             patch.object(hands.keys, "copy_image_dib") as mock_dib, \
+             patch.object(hands.keys, "focus", return_value=True), \
+             patch.object(hands.touch, "keys_into", return_value=True) as mock_keys, \
+             patch.object(hands.touch, "type_into") as mock_type, \
+             patch.object(hands.time, "sleep"):
+            res = h.do_send_image(into="WhatsApp", path=str(img_file), submit=True)
+
+        assert res["ok"] is True
+        assert res["pasted"] is True
+        assert res["sent"] is True
+        mock_dib.assert_called_once()
+        mock_type.assert_not_called()
+        assert (789, 0x11, 0x56) == mock_keys.call_args_list[0].args
+        assert (789, 0x0D) == mock_keys.call_args_list[1].args

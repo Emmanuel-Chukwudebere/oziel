@@ -153,7 +153,15 @@
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
         Peek Screen
       </span>
-      <small>Live snapshot</small>
+      <small>One snapshot</small>
+    </button>
+
+    <button class="act" id="streamBtn">
+      <span class="act-row">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="23 7 16 12 23 17 23 7"/><rect x="1" y="5" width="15" height="14" rx="2"/></svg>
+        <span id="streamLabel">Live View</span>
+      </span>
+      <small id="streamSub">Uses more data</small>
     </button>
 
     <button class="act" data-cmd="trash.undo">
@@ -343,9 +351,22 @@
     };
   }
 
-  document.querySelectorAll(".act").forEach((btn) => {
+  document.querySelectorAll(".act[data-cmd]").forEach((btn) => {
     btn.addEventListener("click", () => sendCmd({ type: btn.dataset.cmd }));
   });
+
+  let streaming = false;
+  const streamBtn = document.getElementById("streamBtn");
+  const streamLabel = document.getElementById("streamLabel");
+  const streamSub = document.getElementById("streamSub");
+  if (streamBtn) {
+    streamBtn.addEventListener("click", () => {
+      streaming = !streaming;
+      sendCmd(streaming ? { type: "stream.start", fps: 2, mode: "fast" } : { type: "stream.stop" });
+      streamLabel.textContent = streaming ? "Stop Live" : "Live View";
+      streamSub.textContent = streaming ? "Streaming · tap to stop" : "Uses more data";
+    });
+  }
 </script>
 </body>
 </html>
