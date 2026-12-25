@@ -185,7 +185,7 @@
   </div>
 
   <div class="content">
-    <canvas id="orb" width="300" height="300"></canvas>
+    <canvas id="orb" width="248" height="248"></canvas>
     <div class="transcript" id="transcript">
       <div class="tstack">
         <div class="line you" id="lineYou"></div>
@@ -222,6 +222,15 @@
         <input class="pin" id="phraseAgain" type="password" spellcheck="false" placeholder="type it again">
         <button class="opt" id="setPhrase">Save with Windows Hello</button></div>
       <span id="phraseMsg">Two or more words you’d never say by accident. Your PIN or fingerprint confirms it’s you — this also works if you’ve forgotten the old one.</span>
+    </div>
+    <div class="row"><span class="rlabel">Phone Remote</span>
+      <div class="opts">
+        <span class="opt note" id="remoteStatus">Connecting…</span>
+        <button class="opt" id="pairPhoneBtn">Pair phone</button>
+        <button class="opt" id="backupNowBtn">Back up history</button>
+      </div>
+      <span id="pairCodeBox" style="font-family:monospace;font-size:13px;color:var(--accent);min-height:1em;"></span>
+      <div class="opts" id="deviceList"></div>
     </div>
     <div class="row"><span class="rlabel">Usage</span>
       <div class="opts"><span class="opt note" id="usageDetail">loading…</span></div>
@@ -648,8 +657,47 @@ async function openSettings() {
         async () => { await api().set_echo_guard(guard); openSettings(); });
   }
   if (s.usage) updateUsage(s.usage);
+  renderRemote(s.remote);
   $("settings").classList.add("open");
 }
+function renderRemote(r) {
+  if (!r) return;
+  const st = $("remoteStatus");
+  if (st) st.textContent = r.connected ? "Connected · Private" : "Reconnecting…";
+  const list = $("deviceList");
+  if (!list) return;
+  list.innerHTML = "";
+  const devs = r.devices || [];
+  if (!devs.length) {
+    const empty = document.createElement("span");
+    empty.className = "opt note";
+    empty.textContent = "No phone paired yet";
+    list.appendChild(empty);
+    return;
+  }
+  for (const d of devs) {
+    opt(list, d.name || "Phone", "Tap to revoke", false, async () => {
+      await api().revoke_device(d.id);
+      const next = await api().get_remote_status();
+      renderRemote(next);
+    });
+  }
+}
+$("pairPhoneBtn").onclick = async () => {
+  const r = await api().create_pairing();
+  const box = $("pairCodeBox");
+  if (r.ok) {
+    box.textContent = "Code: " + r.short_code + "  ·  Open " + r.pair_page + " (expires in 60s)";
+  } else {
+    box.textContent = r.error || "Could not create code";
+  }
+};
+$("backupNowBtn").onclick = async () => {
+  const box = $("pairCodeBox");
+  box.textContent = "Backing up encrypted history…";
+  const r = await api().backup_now();
+  box.textContent = r.ok ? "Backup saved privately (" + r.size + " bytes) ✓" : "Backup failed: " + r.error;
+};
 $("gear").onclick = openSettings;
 $("closeSettings").onclick = () => $("settings").classList.remove("open");
 $("setPhrase").onclick = async () => {

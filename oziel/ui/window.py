@@ -21,7 +21,10 @@ from pathlib import Path
 import webview
 import winsound
 
-from oziel import audio, config, guard, hands, memory, secrets, usage, voiceprint, wake
+from oziel import (
+    audio, cloud_sync, config, daemon, guard, hands, memory,
+    pairing, relay_client, secrets, usage, voiceprint, wake,
+)
 from oziel.live import LiveSession
 from oziel.providers.gemini import GeminiProvider
 
@@ -183,7 +186,20 @@ class Api:
         self._window = None  # set by run() before webview.start()
         self._muted = False
         self._wake = wake.WakeListener(self._on_wake_heard)
-        self.hands = hands.Hands(on_notice=self._timer_rang)
+        self.auth = pairing.DeviceAuth()
+        self.audit = daemon.AuditLog()
+        self.hands = hands.Hands(
+            on_notice=self._timer_rang,
+            on_screenshot=self._on_screenshot,
+        )
+        self.hub = daemon.OzielHub(auth=self.auth, audit=self.audit, hand=self.hands)
+        self.hub.set_handlers(
+            on_abort=self._abort_tools,
+            on_lock_pc=lambda: self.hands.do_system("lock"),
+        )
+        self.relay = relay_client.RelayBridge(self.hub)
+        self.relay.start()
+        self.cloud = cloud_sync.CloudBlobSync(self.auth)
         self._pending: dict | None = None     # a risky action awaiting the go-phrase
         self._pending_lock = threading.Lock()
         self._cfg_lock = threading.RLock()
@@ -221,7 +237,55 @@ class Api:
                 # this session's mic uplink — for the usage sheet
                 "uplink_mb": round(self._live.sent_bytes / 1e6, 2) if self._live else 0.0,
                 "usage": self._meter.summary(),
+                "remote": self.get_remote_status(),
             }
+
+    # ---- remote phone bridge & private backup ----
+    def _on_screenshot(self, meta: dict, image_bytes: bytes) -> None:
+        self.hub.publish_screenshot(meta, image_bytes)
+
+    def _abort_tools(self) -> None:
+        if self._live:
+            self._live.abort_tools()
+
+    def get_remote_status(self) -> dict:
+        return {
+            "connected": bool(self.relay.connected),
+            "relay_url": self.relay.relay_url,
+            "host_id": self.auth.host_fingerprint,
+            "devices": self.auth.list_devices(),
+        }
+
+    def create_pairing(self) -> dict:
+        offer = self.auth.create_pairing_offer()
+        return {
+            "ok": True,
+            "pairing_id": offer["pairing_id"],
+            "short_code": offer["short_code"],
+            "expires_in": offer["expires_in"],
+            "qr_url": offer["qr_url"],
+            "pair_page": f"{pairing.DEFAULT_WEB_URL}/pair/",
+        }
+
+    def list_devices(self) -> list[dict]:
+        return self.auth.list_devices()
+
+    def revoke_device(self, device_id: str) -> dict:
+        ok = self.auth.revoke_device(str(device_id or ""))
+        return {"ok": ok, "devices": self.auth.list_devices()}
+
+    def backup_now(self) -> dict:
+        try:
+            payload = {
+                "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "memory": memory.load(),
+                "audit": self.audit.recent(limit=100),
+                "settings": {k: v for k, v in self.cfg.items() if k not in config.SECRET_KEYS},
+            }
+            res = self.cloud.upload_json("history.json", payload)
+            return {"ok": True, "size": res.get("size", 0)}
+        except Exception as e:
+            return {"ok": False, "error": str(e)[:160]}
 
     # ---- key ----
     def save_key(self, key: str) -> dict:
@@ -506,6 +570,7 @@ class Api:
                            "for the go-phrase. Then wait for the [Oziel] message.")
         elif res.get("ok"):
             self._push_live({"type": "hand", "name": name})
+        self.audit.append(name, "desktop", bool(res.get("ok")), str(res.get("status") or res.get("error") or ""))
         return res
 
     def _locked_out(self, wait: int) -> dict:
@@ -697,6 +762,7 @@ class Api:
         self._sync_meter()
         self._meter.flush()
         self._wake.stop()
+        self.relay.stop()
         if self._tray:
             self._tray.stop()
         self._ui_q.put(None)
