@@ -24,7 +24,17 @@ import numpy as np
 import sounddevice as sd
 import websockets
 
-MODEL = "gemini-3.1-flash-live-preview"
+from oziel.providers import models
+
+MODEL = models.LIVE_MODEL
+
+# Tools that touch foreground focus, mouse, keyboard, or clipboard must not
+# collide with each other when multiple calls arrive in one turn.
+UI_TOOLS = frozenset({
+    "type_text", "fix_text", "press_keys", "click", "click_at", "scroll",
+    "window", "open_app", "open_website", "close_app", "read_text",
+    "list_controls", "clipboard",
+})
 WS_URL = (
     "wss://generativelanguage.googleapis.com/ws/"
     "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
@@ -120,26 +130,50 @@ class LiveSession:
         self._muted = threading.Event()
         self._thread: threading.Thread | None = None
         self.dropped = 0  # mic chunks discarded because upload stalled
-        self.sent_bytes = 0  # uplink payload, for the usage meter
-        self.recv_bytes = 0  # downlink audio bytes
+        self.sent_bytes = 0       # raw PCM uplink bytes (for accurate token/cost meter)
+        self.wire_sent_bytes = 0  # base64/JSON wire bytes (for cellular data meter)
+        self.recv_bytes = 0       # downlink raw PCM audio bytes
         self._idle_sleep = idle_sleep  # seconds of quiet before Oziel sleeps
         self._sleep_req = threading.Event()  # finish this turn, then sleep
         self._player: _Player | None = None
         self._loop = None  # the session's asyncio loop, once connected
         self._ws = None
+        self._send_lock = None
+        self._ui_lock = None
+        self._tool_tasks: set[asyncio.Task] = set()
+        self._tool_lock = threading.Lock()
+
+    async def _ws_send(self, msg: str) -> None:
+        ws, lock = self._ws, self._send_lock
+        if not (ws and lock):
+            return
+        async with lock:
+            await ws.send(msg)
 
     def send_text(self, text: str) -> bool:
         """Any thread: slip a text turn into the conversation (tool results
         that land later, like a checked go-phrase or a timer)."""
-        loop, ws = self._loop, self._ws
-        if not (loop and ws and self.running):
+        loop, ws, lock = self._loop, self._ws, self._send_lock
+        if not (loop and ws and lock and self.running):
             return False
         msg = json.dumps({"clientContent": {
             "turns": [{"role": "user", "parts": [{"text": text}]}],
             "turnComplete": True,
         }})
-        asyncio.run_coroutine_threadsafe(ws.send(msg), loop)
+        asyncio.run_coroutine_threadsafe(self._ws_send(msg), loop)
         return True
+
+    def abort_tools(self) -> int:
+        """Cancel any in-flight tool tasks (non-blocking receiver kill switch).
+        Returns the number of tasks signaled to cancel."""
+        loop = self._loop
+        if not loop:
+            return 0
+        with self._tool_lock:
+            tasks = [t for t in self._tool_tasks if not t.done()]
+        for t in tasks:
+            loop.call_soon_threadsafe(t.cancel)
+        return len(tasks)
 
     def sleep_after_turn(self):
         """Voice mute: let Oziel finish its short goodbye, then close."""
@@ -251,10 +285,12 @@ class LiveSession:
                 raise RuntimeError(f"setup rejected: {json.dumps(first)[:200]}")
             player.stream.start()
             mic.start()
-            self._loop, self._ws = loop, ws
+            send_lock = asyncio.Lock()
+            self._loop, self._ws, self._send_lock = loop, ws, send_lock
+            self._ui_lock = asyncio.Lock()
             self._emit({"type": "state", "value": "listening"})
             if self._kickoff:
-                await ws.send(json.dumps({"clientContent": {
+                await self._ws_send(json.dumps({"clientContent": {
                     "turns": [{"role": "user",
                                "parts": [{"text": self._kickoff}]}],
                     "turnComplete": True,
@@ -266,10 +302,12 @@ class LiveSession:
                 pre = deque(maxlen=PRE_ROLL)
                 noise, hang, open_ = GATE_FLOOR / GATE_OVER_NOISE, 0, False
 
-                async def send(payload: dict):
+                async def send(payload: dict, raw_pcm_len: int = 0):
                     msg = json.dumps({"realtimeInput": payload})
-                    self.sent_bytes += len(msg)
-                    await ws.send(msg)
+                    self.wire_sent_bytes += len(msg)
+                    if raw_pcm_len:
+                        self.sent_bytes += raw_pcm_len
+                    await self._ws_send(msg)
 
                 while not self._stop_req.is_set():
                     try:
@@ -307,14 +345,17 @@ class LiveSession:
                             pre.append(c)
                     if out:
                         last_active = loop.time()
+                        pcm_blob = b"".join(out)
                         if self._on_speech:
-                            self._on_speech(b"".join(out))
+                            self._on_speech(pcm_blob)
                         a, f0 = voice_frame(np.frombuffer(out[-1], np.int16), IN_RATE)
                         self._emit({"type": "voice", "who": "you", "a": a, "f": f0})
-                        await send({"audio": {
-                            "data": base64.b64encode(b"".join(out)).decode(),
-                            "mimeType": f"audio/pcm;rate={IN_RATE}",
-                        }})
+                        await send({
+                            "audio": {
+                                "data": base64.b64encode(pcm_blob).decode(),
+                                "mimeType": f"audio/pcm;rate={IN_RATE}",
+                            }
+                        }, raw_pcm_len=len(pcm_blob))
                     if open_ and hang == 0:
                         self._emit({"type": "voice", "who": "you", "a": 0, "f": 0})
                         # tell the server the stream paused, so its VAD
@@ -323,6 +364,102 @@ class LiveSession:
                         await send({"audioStreamEnd": True})
                 mic.stop()  # stop capturing before the close handshake
                 await ws.close()
+
+            async def _run_one_tool(c: dict) -> dict:
+                cid = c.get("id")
+                cname = c.get("name")
+                cargs = c.get("args") or {}
+                self._emit({"type": "tool_start", "id": cid, "name": cname})
+                try:
+                    if cname in UI_TOOLS and self._ui_lock is not None:
+                        async with self._ui_lock:
+                            result = await loop.run_in_executor(
+                                None, self._on_tool, cname, cargs
+                            )
+                    else:
+                        result = await loop.run_in_executor(
+                            None, self._on_tool, cname, cargs
+                        )
+                    payload = result if isinstance(result, dict) else {"ok": True}
+                    self._emit({
+                        "type": "tool_done",
+                        "id": cid,
+                        "name": cname,
+                        "ok": bool(payload.get("ok", True)),
+                    })
+                except asyncio.CancelledError:
+                    payload = {"ok": False, "cancelled": True,
+                               "error": "tool aborted by user"}
+                    self._emit({
+                        "type": "tool_done",
+                        "id": cid,
+                        "name": cname,
+                        "ok": False,
+                        "cancelled": True,
+                    })
+                except Exception as e:
+                    payload = {"ok": False, "error": str(e)}
+                    self._emit({
+                        "type": "tool_done",
+                        "id": cid,
+                        "name": cname,
+                        "ok": False,
+                        "error": str(e),
+                    })
+                return {"id": cid, "name": cname, "response": payload}
+
+            async def _dispatch_tools(calls: list[dict]):
+                # Run independent calls concurrently; UI_TOOLS serialize via _ui_lock.
+                # If abort_tools() cancels this dispatcher task, cancel every child
+                # and still flush cancelled toolResponse entries to the live session.
+                children = [asyncio.create_task(_run_one_tool(c)) for c in calls]
+                try:
+                    responses = list(await asyncio.gather(*children, return_exceptions=False))
+                except asyncio.CancelledError:
+                    for ch in children:
+                        if not ch.done():
+                            ch.cancel()
+                    gathered = await asyncio.gather(*children, return_exceptions=True)
+                    responses = []
+                    for c, item in zip(calls, gathered):
+                        if isinstance(item, dict):
+                            responses.append(item)
+                        else:
+                            cid, cname = c.get("id"), c.get("name")
+                            self._emit({
+                                "type": "tool_done",
+                                "id": cid,
+                                "name": cname,
+                                "ok": False,
+                                "cancelled": True,
+                            })
+                            responses.append({
+                                "id": cid,
+                                "name": cname,
+                                "response": {
+                                    "ok": False,
+                                    "cancelled": True,
+                                    "error": "tool aborted by user",
+                                },
+                            })
+                if responses and not self._stop_req.is_set():
+                    try:
+                        await self._ws_send(json.dumps(
+                            {"toolResponse": {"functionResponses": responses}}
+                        ))
+                    except (websockets.exceptions.ConnectionClosed, asyncio.CancelledError):
+                        pass
+
+            def _spawn_tools(calls: list[dict]):
+                task = asyncio.create_task(_dispatch_tools(calls))
+                with self._tool_lock:
+                    self._tool_tasks.add(task)
+
+                def _done(t: asyncio.Task):
+                    with self._tool_lock:
+                        self._tool_tasks.discard(t)
+
+                task.add_done_callback(_done)
 
             async def receiver():
                 nonlocal you, oziel, speaking, last_active
@@ -355,18 +492,9 @@ class LiveSession:
                         self._emit({"type": "turn"})
                         you, oziel = "", ""
                     if "toolCall" in msg and self._on_tool:
-                        responses = []
-                        for c in msg["toolCall"].get("functionCalls", []):
-                            result = await loop.run_in_executor(
-                                None, self._on_tool,
-                                c.get("name"), c.get("args") or {})
-                            responses.append({
-                                "id": c.get("id"),
-                                "name": c.get("name"),
-                                "response": result or {"ok": True},
-                            })
-                        await ws.send(json.dumps(
-                            {"toolResponse": {"functionResponses": responses}}))
+                        calls = msg["toolCall"].get("functionCalls", [])
+                        if calls:
+                            _spawn_tools(calls)
                     if "goAway" in msg:
                         self._emit({"type": "notice",
                                     "text": "session ending soon"})
@@ -415,6 +543,17 @@ class LiveSession:
                 pass
             finally:
                 self._stop_req.set()
+                with self._tool_lock:
+                    pending_tasks = list(self._tool_tasks)
+                    self._tool_tasks.clear()
+                for t in pending_tasks:
+                    if not t.done():
+                        t.cancel()
+                if pending_tasks:
+                    await asyncio.gather(*pending_tasks, return_exceptions=True)
+                self._ws = None
+                self._send_lock = None
+                self._loop = None
                 mic.stop()
                 mic.close()
                 player.stream.stop()

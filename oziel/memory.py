@@ -12,6 +12,7 @@ import json
 import time
 
 from oziel import config
+from oziel.providers import models
 
 MEMORY_PATH = config.CONFIG_DIR / "memory.json"
 MAX_SESSIONS = 20     # keep the last N session summaries
@@ -63,7 +64,7 @@ def summarise_transcript(transcript: str, api_key: str) -> str | None:
     headers = {"x-goog-api-key": api_key}
     try:
         r = requests.post(
-            f"{api}/models/gemini-3.5-flash-lite:generateContent",
+            f"{api}/models/{models.MEMORY_MODEL}:generateContent",
             json=body, headers=headers, timeout=20,
         )
         r.raise_for_status()

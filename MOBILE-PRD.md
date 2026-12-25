@@ -1,154 +1,152 @@
-# Product Requirements Document (PRD): Oziel + Oziel Mobile
+# Product Requirements Document (PRD): Oziel + Oziel Remote
 
 **Capstone:** #1 of 5 (AI × Mobile / Systems Portfolio)  
 **Owner:** Emmanuel Chukwudebere  
-**Status:** Draft v1.0 — Active Build  
-**Date:** 2026-12-20  
-**Related Docs:** [`PRD.md`](PRD.md) (original desktop vision), [`AUDIT.md`](AUDIT.md) (current codebase audit)
+**Distribution:** **Free, closed-source** (proprietary desktop binary + hosted PWA client; BYOK free-tier AI)  
+**Status:** Draft v2.0 — Active Build  
+**Date:** 2026-12-25  
+**Related Docs:** [`PRD.md`](PRD.md) (original desktop vision), [`AUDIT.md`](AUDIT.md) (codebase audit), [`CONTEXT.md`](CONTEXT.md) (strategy & learnings)
 
 ---
 
 ## 1. Executive Summary & Positioning
 
-**Oziel Mobile** lets you **run your Windows computer remotely from your Android phone** — by voice, quick controls, live screen peek, and human-in-the-loop approval cards — with **zero monthly subscription**, **no third-party cloud relay owning your data**, and **full coding-session orchestration** built in.
+**Oziel Remote** lets you **run your Windows computer remotely from your phone — directly in any mobile browser (no app install required) or via the optional Android app** — using voice, quick controls, live screenshots, risk-gated approvals, and coding-session orchestration.
+
+It is **free to use**, **closed-source**, collects **zero email addresses or passwords**, and routes traffic through an **end-to-end encrypted (E2EE) outbound tunnel** so the relay never sees your audio, screenshots, or commands.
 
 ### Why This Beats Existing Tools
-| Tool | What It Does | Gap Oziel Mobile Fills |
+| Tool | What It Does | Gap Oziel Remote Fills |
 |---|---|---|
-| **Claude Duet** | Proactive mobile agent + remote coding approvals | Closed-source, requires paid Claude Pro/Max/Ultra/Team plan, Anthropic-only, cloud-first |
+| **Claude Duet** | Proactive mobile agent + remote coding approvals | Paid Pro/Max/Ultra/Team plan required, Anthropic-only, cloud-first, coding/chat focused |
 | **Claude Code Remote (`claude rc`)** | Mirrors one Claude Code terminal to mobile | Coding-only — cannot control Windows apps, files, screen, or media |
-| **Happy (OSS)** | E2EE mobile relay for coding CLIs | Terminal/agent wrapper only — no full desktop voice assistant, UIA action ladder, or voiceprint gate |
-| **Remote Desktop (AnyDesk / Parsec)** | Raw video streaming + tiny cursor | Painful one-handed on a phone, high bandwidth on cellular, zero AI/voice orchestration |
+| **Happy** | E2EE relay for coding CLIs | Terminal/agent wrapper only — no full desktop voice assistant, vision-grounded clicking, or voiceprint gate |
+| **Remote Desktop (AnyDesk / Parsec)** | Raw video stream + tiny cursor | Painful one-handed on a phone, heavy bandwidth on cellular, zero AI/voice orchestration |
 
-**Oziel Mobile's wedge:** One **free, open-source, BYOK, provider-swappable** mobile control plane for your **entire computer**: apps, files, browser, media, screen inspection, **risk-gated approvals**, and **ConPTY coding agents**.
+**Oziel Remote's wedge:** **Free + zero-account + browser-first (PWA) + E2EE tunnel** controlling your **entire Windows computer** (apps, files, browser, vision-grounded UI clicking, screenshots sent to your phone, risk-gated approvals, and v2 ConPTY coding agents).
 
 ---
 
 ## 2. Target Hardware & Constraints
 
-- **Host:** Windows 10/11 PC (existing: i7-8650U, 16 GB RAM, Python 3.13 + existing `oziel/` package).
-- **Mobile Primary / Worst-Case Benchmark:** Android phone — explicitly benchmarked on **UMIDIGI A11** (3 GB RAM, Helio G25, LineageOS 23.2 / Android 16) so performance holds on low-end devices. *Zero dependency on root or obscure sensors — installs cleanly on any Android 10+ phone.*
-- **Network:** Local LAN Wi-Fi **or** direct encrypted overlay (**Tailscale** / WireGuard) over cellular — zero third-party Oziel relay servers required for v1.
+- **Host:** Windows 10/11 PC (existing: i7-8650U, 16 GB RAM, Python 3.13 + `oziel/` package).
+- **Primary Remote Client:** **Mobile Web App (PWA)** at `https://oziel.vercel.app` (Chrome on Android, Safari on iOS — **no app install required**).
+- **Optional Enhanced Client:** Native Android app (for background screen-off Foreground Service & hardware-button wake), sharing the exact same E2EE protocol and benchmarked on **UMIDIGI A11** (3 GB RAM, Helio G25, LineageOS 23.2 / Android 16).
+- **Network:** Outbound-only **E2EE Tunnel Relay** (works on ANY mobile network/Wi-Fi with zero port forwarding and zero Tailscale install) + optional WebRTC/LAN direct fast-path.
 
 ---
 
-## 3. Target User & Core Jobs-to-be-Done
+## 3. Zero-Account Login & Security Model (No Email, No Codes, No OAuth)
 
-1. **Away-from-desk control (kitchen / bed / commute):** *"Oziel, check if my build finished, read the error, open VS Code, and tell me what's on screen."*
-2. **Safe remote authorization:** Approve or deny a risky file move, PowerShell command, delete, or `git push` from your phone with **Android BiometricPrompt + go-phrase** — never blindly auto-executed.
-3. **Emergency visibility & kill switch:** See every action Oziel takes in real time, peek at the desktop screenshot (~60–120 KB JPEG), pause listening, abort a running tool, or **lock Windows** in one tap.
-4. **Hands-free coding conductor (v2):** Run Claude Code / terminal sessions under an Oziel-owned ConPTY, read summaries aloud, inspect diffs on mobile, dictate instructions with read-back confirmation, and get notified when a session finishes or blocks.
+Users **never** give an email, password, phone number, SMS/email OTP, or Google account.
+
+### 3.1 Root of Trust — Hardware-Bound Identity
+- On first launch on Windows, Oziel generates a **Host Identity Keypair**:
+  - `Ed25519` (signing device certificates & challenge responses)
+  - `X25519` (ephemeral E2EE key agreement)
+  - Private keys sealed in **Windows DPAPI** (bound to user account + OS).
+- An **optional offline 12-word Recovery Phrase** (or printable Recovery QR) is offered once so users can restore identity if they replace their laptop — zero server-side reset flow needed.
+
+### 3.2 First-Time Device Pairing (Web PWA or Android App)
+1. User clicks **Pair Phone** on the laptop (or runs `oziel pair`).
+2. Laptop displays a single-use **60-second QR code** AND an **8-character short code** (e.g. `7K4M-9Q2P` if typing instead of scanning):
+   ```json
+   { "v": 1, "relay": "wss://relay.oziel.dev", "pid": "<pairing_id>", "hfp": "<host_pubkey_sha256>", "eph": "<x25519_pub_b64>" }
+   ```
+3. Phone opens `https://oziel.vercel.app/pair` (via QR or typing the URL + short code).
+4. Phone generates a **non-extractable device keypair** (WebCrypto `ECDSA P-256` / `X25519` persisted in IndexedDB on web, or **Android Keystore** on native app).
+5. **MitM-Proof SAS Confirmation:** Both screens compute and display the **same 4-digit code + 2 emoji** derived from `HKDF(X25519_shared, host_pub, client_pub, pairing_id)`. User verifies they match and clicks **Approve** on the laptop (confirmed via Windows Hello if enabled).
+6. Host signs and sends a **revocable Device Capability Token** over the newly encrypted channel.
+
+### 3.3 Returning Login (Zero Email, Zero Friction)
+- **Web / PWA:** User opens `https://oziel.vercel.app` → taps **Unlock** → **Passkey (WebAuthn — Face ID / Fingerprint / Device PIN)** unlocks the local device credential and signs a fresh server challenge over the E2EE tunnel.
+- **No password, no phishing, no email inbox, no OAuth tracking.**
+- **Revocation:** Laptop shows all paired devices with last-seen time & one-click **Revoke** (instant cryptographic cutoff; host deletes the device's public key hash).
+- **Brute-force protection:** Short pairing codes expire in 60 s, single-use, max 3 wrong attempts triggers lockout (persisted via `guard.Tries`).
 
 ---
 
-## 4. System Architecture
+## 4. Tunnel & Dual-Client Architecture
+
+Why a blind E2EE relay instead of `ws://192.168.x.x:8765`?
+- An **`https://` website cannot open `ws://` LAN sockets** (browser mixed-content block), and self-signed LAN TLS certs fail browser trust.
+- An outbound-only **`wss://` tunnel** solves **NAT, firewalls, cellular networks, mixed-content, and zero-install UX** in one move.
 
 ```text
 ┌────────────────────────────────────────────────────────────────┐
-│  Android Client (oziel-mobile / Kotlin + Jetpack Compose)      │
-│  ────────────────────────────────────────────────────────────  │
-│  • Foreground Service (mic + audio + WS, survives screen-off)  │
-│  • Audio Engine (16 kHz PCM in / 24 kHz PCM out / barge-in)    │
-│  • Presence Orb + Live Transcript + Audio Route (earbuds/spk)  │
-│  • Live Tool Feed + Pause / Abort Tool / Lock PC kill-switch   │
-│  • Approval Cards (BiometricPrompt + optional go-phrase)       │
-│  • Remote Eyes Sheet (on-demand JPEG frame + refresh + zoom)   │
-│  • Sessions Tab (v2: ConPTY coding-agent stream & diffs)       │
-│  • QR Pairing + Encrypted Keystore Token Storage               │
+│  Phone Browser (PWA: oziel.vercel.app)  [OR Android APK]     │
+│  • WebCrypto E2EE (X25519 + AES-256-GCM) + IndexedDB keys      │
+│  • Passkey (WebAuthn) returning unlock                         │
+│  • AudioWorklet (16 kHz PCM in / 24 kHz PCM out / speech gate) │
+│  • Presence Orb + Live Transcript + Tool/Chain Progress Cards  │
+│  • Screenshot Inbox (receives live PNG/JPEG + pinch-to-zoom)   │
+│  • Approval Cards (Biometric/Passkey + go-phrase for high risk)│
+│  • Pause / Abort Chain / Lock PC kill-switch                   │
 └───────────────────────────┬────────────────────────────────────┘
-                            │  WSS / WS over LAN or Tailscale
-                            │  Control: JSON-RPC + seq IDs
-                            │  Audio:   Binary PCM frames (1B tag)
+                            │  wss://relay.oziel.dev (E2EE ciphertext ONLY)
                             ▼
 ┌────────────────────────────────────────────────────────────────┐
-│  Windows Host Daemon (oziel/daemon.py — extracted from UI)     │
-│  ────────────────────────────────────────────────────────────  │
-│  • OzielHub: single state machine & sequence-numbered event bus│
-│  • Auth & Pairing Manager (QR nonce, per-device token, revoke) │
-│  • Audio Mux (active source: laptop | phone:<device_id>)       │
-│  • Non-blocking LiveSession (async tool tasks + abort handles) │
-│  • Security Layer (DPAPI secrets, hardened _read_only, audit)  │
-│  • Existing engines: hands.py, eyes.py, touch.py, memory.py,   │
-│    voiceprint.py, wake.py, usage.py, providers/                │
-│  • v2: conductor.py (ConPTY PTY host, human-input-wins)        │
-└───────────┬───────────────────────────────────────┬────────────┘
-            │ Local IPC / Event Bus                 │ Outbound API
-            ▼                                       ▼
-┌───────────────────────────┐       ┌────────────────────────────┐
-│  Desktop Presence Window  │       │  ModelProvider (BYOK)      │
-│  (pywebview thin client)  │       │  Gemini Live / Mistral /   │
-└───────────────────────────┘       │  future local fallback     │
-                                    └────────────────────────────┘
+│  Blind E2EE Tunnel Relay (Cloudflare Worker + Durable Object)  │
+│  • Routes opaque ciphertext frames by host_id + room           │
+│  • Enforces rate limits, pairing TTL, and signature checks     │
+│  • ZERO access to audio, screenshots, commands, or keys        │
+└───────────────────────────┬────────────────────────────────────┘
+                            │  Outbound wss:// (no open ports!)
+                            ▼
+┌────────────────────────────────────────────────────────────────┐
+│  Windows Host Daemon (oziel/daemon.py — proprietary binary)    │
+│  • OzielHub: state machine, seq-numbered replay ring (500 ev)  │
+│  • DeviceAuth: Ed25519/X25519 keys, SAS verify, token revoke   │
+│  • Audio Mux: laptop | web:<device> | android:<device>         │
+│  • LiveSession: parallel non-blocking tools + chain DAG engine │
+│  • Upgraded Eyes/Touch: DPI-aware, DWM capture, SoM + Vision   │
+│    grounding, click_at/scroll, screenshot save/copy/send       │
+│  • Security Layer: DPAPI secrets, hardened _read_only, audit   │
+│  • v2: conductor.py (ConPTY coding-agent host, human-wins)     │
+└────────────────────────────────────────────────────────────────┘
 ```
 
----
-
-## 5. Wire Protocol (v1 — Minimal & Versioned)
-
-**Endpoint:** `ws://<host>:<port>/v1/stream` (default port `8765`, bound to `127.0.0.1` + LAN/Tailscale IP only when pairing enabled — never `0.0.0.0` without auth).
-
-### 5.1 Pairing Flow (Zero Cloud)
-1. Host runs `oziel pair` (or clicks **Pair Phone** in Desktop Settings).
-2. Host generates a single-use **60-second pairing QR** containing: `{ "v": 1, "urls": ["ws://192.168.x.x:8765", "ws://100.x.y.z:8765"], "code": "<32B base64url>", "host_fp": "<sha256 cert/host key>" }`.
-3. Phone scans QR → calls `POST /v1/pair` with `code`, `device_name`, and client public key/nonce → receives a **revocable per-device token** (stored in Android EncryptedSharedPreferences/Keystore; host stores only SHA-256 hash + metadata in `%APPDATA%\Oziel\devices.json`).
-4. Subsequent connections authenticate via `Authorization: Bearer <token>` (or WebSocket handshake header) + challenge-response nonce against replay.
-
-### 5.2 Control Frames (JSON Text)
-Every server→client event carries `"seq"` (monotonic integer) so mobile can request missed events after Wi-Fi ↔ cellular drops (`hello { last_seq }`).
-
-- **Client → Host:** `hello`, `session.start`, `session.sleep`, `session.mute`, `audio.claim`, `tool.abort`, `approval.respond { id, decision, proof }`, `eyes.capture { into? }`, `system.lock`, `ping`, *(v2: `pty.input`, `pty.interrupt`, `pty.attach`)*.
-- **Host → Client:** `state`, `voice`, `you`, `oziel`, `turn`, `interrupted`, `tool.start`, `tool.done`, `approval.request`, `eyes.frame_meta`, `audit.entry`, `notice`, `usage`, `error`, `pong`, *(v2: `pty.output`, `pty.status`)*.
-
-### 5.3 Binary Frames (Low Overhead for Cellular)
-1-byte frame tag prefix + raw payload:
-- `0x01`: Phone → Host uplink PCM (`16 kHz`, mono, `int16`, 100 ms chunks = 3,200 bytes)
-- `0x02`: Host → Phone downlink PCM (`24 kHz`, mono, `int16`)
-- `0x03`: Host → Phone JPEG frame (`eyes.py` snapshot, ~60–120 KB)
-
-*Bandwidth discipline:* Local speech gate runs on the phone before sending `0x01` frames, preserving Oziel's cellular-saving guarantee (silence never leaves the phone).
+*Note:* For same-Wi-Fi power users, WebRTC DataChannel (signaled via the same relay) or direct LAN/Tailscale serves as an optional low-latency fast-path.
 
 ---
 
-## 6. Functional Requirements
+## 5. Upgraded Sight, Clicking & Screenshot Delivery
 
-### 6.1 P0 — Host Hardening & Headless Refactor (from `AUDIT.md`)
-- **FR-1.1:** Fix `AUDIT.md` **F-01** (DPAPI secrets + hardened `_read_only()` blocking `.env`, `.ssh`, `AppData\Oziel`, `env:`, `&` + stdout secret redaction).
-- **FR-1.2:** Fix **F-03, F-04, F-06, F-07** (non-blocking async tool tasks + abort handle, persistent lockout, thread locks + atomic `config.save()`, shared `_assert_inside_home()`, lazy UIA import).
-- **FR-1.3:** Extract headless `OzielHub` daemon (`oziel/daemon.py`) owning the state machine, reconnect backoff, audio mux, and sequence-numbered replay ring buffer (last 500 events). Desktop `window.py` keeps full feature parity as a thin subscriber.
-- **FR-1.4:** Append-only, secret-redacted JSONL audit log (`%APPDATA%\Oziel\audit.jsonl`) tagging every action with `source: desktop | mobile:<name>`.
-- **FR-1.5:** Centralize model IDs (`providers/models.py`), fix byte metering (`raw_pcm` vs JSON envelope), and add a `pytest` suite covering policy/security/protocol invariants.
-
-### 6.2 P0 — Android Voice Remote & Kill Switch (M2)
-- **FR-2.1:** QR pairing screen + device list/revoke support on both host and Android.
-- **FR-2.2:** Native Kotlin + Jetpack Compose app with a **Foreground Service** (`microphone` + `dataSync`/`connectedDevice`) that keeps voice & control alive when the screen turns off or another app is open.
-- **FR-2.3:** Audio route selector (`Earbuds / Bluetooth` full-duplex with barge-in vs `Speaker` echo-guard) and push-to-talk / hardware-button wake toggle.
-- **FR-2.4:** Real-time **Activity & Control screen**: live orb + transcript, real-time tool execution cards (`name`, summary, status, duration), **Pause/Sleep**, **Abort Running Tool**, and **Lock PC** buttons.
-- **FR-2.5:** Resilient reconnect: exponential backoff + `hello { last_seq }` event replay across Wi-Fi ↔ cellular drops, with honest connection-status pill (`LAN` / `Tailscale` / `Reconnecting` / `Offline`).
-
-### 6.3 P1 — Remote Eyes & Risk-Gated Mobile Approvals (M3)
-- **FR-3.1:** **Remote Eyes Peek:** Tap **Peek** (or say *"show me my screen"*) to fetch a live compressed `eyes.py` JPEG frame over binary tag `0x03`, with pinch-to-zoom, window picker, and manual refresh (zero continuous video spam).
-- **FR-3.2:** **High-Priority Approval Cards:** When `hands.py` returns `needs_go_phrase` while mobile is active, host pushes an `approval.request` notification + modal card showing exact action summary, risk class, and countdown (`45 s` timeout, fail-closed).
-- **FR-3.3:** **Two-Factor Mobile Approval:** Risky approval requires **Android `BiometricPrompt` (fingerprint/PIN)** — and for destructive/command actions, optional go-phrase confirmation — before the host executes with `confirmed=True`. Never bypassable by the LLM.
-- **FR-3.4:** **Persistent Timers & Proactive Alerts:** Persist timers to disk and push high-priority Android notifications when timers ring or background tools finish.
-
-### 6.4 P1 — Coding-Session Conductor (M4 / v2 Differentiator)
-- **FR-4.1:** Host-side `oziel/conductor.py` spawns coding agents (starting with **Claude Code**) inside a Windows **ConPTY** pseudo-terminal — always visible on the desktop, never hidden.
-- **FR-4.2:** **Human-input-wins arbitration:** Typing directly on the laptop keyboard immediately yields Oziel control until told *"take over again"* (or tapped on phone).
-- **FR-4.3:** Mobile **Sessions Tab**: live tail of active ConPTY output, summarized status badge (`running | waiting input | blocked | done | failed`), dictated follow-up with read-back confirmation, `Ctrl+C` / interrupt button, and push notification on completion/block.
+### 5.1 Root Causes Fixed
+- **DPI coordinate mismatch** (125% / 150% / 200% Windows scaling made `SetCursorPos` miss UIA rects) → **Per-Monitor DPI Awareness v2** (`SetProcessDpiAwarenessContext(-4)`).
+- **Window capture shadow/occlusion bugs** → **`DwmGetWindowAttribute(DWMWA_EXTENDED_FRAME_BOUNDS)`** + **`PrintWindow(PW_RENDERFULLCONTENT)`** fallback + **multi-monitor support**.
+- **Blurry screenshots (`1280px, q55`)** → **`fast`** (`1280px, q60`) for quick glance vs **`sharp`** (`1920px, q84` / PNG) for reading code, small buttons, and coordinate grounding.
+- **UIA blind spots** (Electron, Chrome canvas, Spotify, Discord, custom Win32/Qt controls) → broadened control types (`Custom`, `Group`, `Text`, `Image`, `DataItem`, `Document`, `Pane` when named/actionable) + `LegacyIAccessiblePattern` fallback + **Set-of-Mark (SoM) vision grounding (`eyes.locate_target`)** returning exact `[0..1000]` coordinates mapped to screen pixels.
+- **No direct mouse primitives** → `click_at(x, y, button="left|right|double")`, `scroll(direction, amount, into)`.
+- **No screenshot output** → **`take_screenshot`** tool supporting `save` (`Pictures/Oziel/`), `copy` (clipboard `CF_DIB` ready to paste into WhatsApp/Slack/Discord/email), and **`send_to_phone`** (streams binary frame `0x03` directly to the connected web/mobile client!).
 
 ---
 
-## 7. Non-Functional Requirements & Hard Budgets
+## 6. Parallel Actions & Multi-Step Action Chains
 
-| Metric | Budget | Verification Target |
-|---|---|---|
-| **Android resident PSS RAM** | `< 120 MB` idle / `< 160 MB` active audio | Measured via `adb shell dumpsys meminfo` on 3 GB UMIDIGI A11 |
-| **Host daemon idle RAM** | `< 350 MB` resident (no local LLM) | Measured via `psutil` on Windows host |
-| **Audio uplink (silence)** | `0 KB/s` (gated locally on phone) | Packet/byte counter during 60 s quiet room |
-| **Voice E2E latency (LAN)** | `≤ 2.0 s` median end-of-speech → first audio byte on phone | 20-turn measured benchmark script |
-| **Reconnect + replay time** | `≤ 3.0 s` after network toggle | Toggle Wi-Fi off→on mid-session; verify zero lost tool events |
-| **Security invariant** | `0` risky commands executed unapproved; `0` secrets leaked in `_read_only` | Automated `pytest` adversarial suite + manual pen-check |
-| **Cost** | `$0/mo` platform fee (owner BYOK free-tier Gemini / future Mistral) | Accurate raw-PCM meter reported in Desktop + Mobile |
+- **Concurrent Tool Dispatch (`live.py`):** When the model returns multiple tool calls in a single turn, **independent non-UI tools run in parallel** (e.g., `status` + `volume` + `take_screenshot` at once), while **UI-focus/input tools** (`type_text`, `click`, `click_at`, `press_keys`, `scroll`, `window`, `open_app`) serialize safely behind a single `_ui_lock` so actions never fight over focus or clipboard.
+- **`run_chain` DAG Tool (`hands.py`):** Explicit multi-step workflow executor supporting:
+  - `steps: [{ id, tool, args, depends_on?: [...], on_error?: "stop" | "continue" }]`
+  - **Parallel wave execution** — all ready steps with satisfied dependencies execute simultaneously.
+  - **Strict dependency gating** — downstream steps are skipped cleanly if a prerequisite fails (`ok: false`).
+  - **Mid-chain go-phrase pause** — if any step triggers `needs_go_phrase`, dependent steps halt and return the approval request without ever bypassing security.
+  - **Abort support** — cancelling a chain interrupts pending waves cleanly.
+
+---
+
+## 7. Wire Protocol (v1 — E2EE Envelope)
+
+All payloads over the relay are wrapped in an E2EE frame:
+`{ "sid": "<session_id>", "ctr": <nonce_u64>, "ct": "<base64url AES-256-GCM ciphertext>" }`
+
+Inside the decrypted payload:
+- **Control JSON (seq-numbered for reconnect replay):**
+  - Client → Host: `hello`, `session.start`, `session.sleep`, `session.mute`, `audio.claim`, `tool.abort`, `chain.abort`, `approval.respond`, `eyes.capture`, `system.lock`, `ping`, *(v2: `pty.input`, `pty.interrupt`, `pty.attach`)*.
+  - Host → Client: `state`, `voice`, `you`, `oziel`, `turn`, `interrupted`, `tool.start`, `tool.done`, `chain.progress`, `approval.request`, `eyes.frame_meta`, `audit.entry`, `notice`, `usage`, `error`, `pong`.
+- **Binary payloads (1-byte tag prefix inside E2EE):**
+  - `0x01`: Phone → Host PCM (`16 kHz`, mono, `int16`)
+  - `0x02`: Host → Phone PCM (`24 kHz`, mono, `int16`)
+  - `0x03`: Host → Phone Screenshot (`JPEG/PNG` bytes for `take_screenshot` / `eyes.capture`)
 
 ---
 
@@ -156,25 +154,22 @@ Every server→client event carries `"seq"` (monotonic integer) so mobile can re
 
 | Milestone | Scope | Done When |
 |---|---|---|
-| **M0 — Audit Fixes & Safety** | `AUDIT.md` F-01, F-03, F-04, F-06, F-07, F-08, F-09, F-10, F-11 | `pytest` green; secret-path `_read_only` tests blocked; `import oziel.hands` < 1 s; non-blocking tool execution verified |
-| **M1 — Headless Daemon + WS Protocol** | `oziel/daemon.py`, pairing CLI/QR, WS server, replay ring, desktop thin client | Python CLI test client pairs via token, sends audio, receives replies + tool events + replay after forced disconnect; desktop UI still works identically |
-| **M2 — Android Voice Remote** | `oziel-mobile/` Kotlin/Compose app, Foreground Service, QR pair, voice loop, tool feed, kill switches | Install APK on phone, lock screen, say *"Oziel, check battery and open Notepad"* → executes on PC and speaks reply back on phone; RAM < 160 MB on A11 |
-| **M3 — Remote Eyes + Approvals** | JPEG peek sheet, `approval.request` push notifications, `BiometricPrompt` gate, persistent timers | Trigger `delete` / non-read-only `run_command` remotely → blocked until biometric-approved; timeout fails closed; Eyes frame loads < 1.5 s |
-| **M4 — ConPTY Conductor (v2)** | `conductor.py` + Mobile Sessions tab | Complete one real coding task on laptop away from keyboard using phone monitoring + dictation + completion alert |
+| **M0 — Security, Sight, Clicking & Chains** | `AUDIT.md` P0/P1 fixes + centralized models + DPI/DWM/SoM `eyes.py` + broader `touch.py` + `take_screenshot` + `click_at` + `scroll` + parallel `live.py` + `run_chain` DAG + `pytest` | Full `pytest` suite green; secret-path `_read_only` blocked; `click` falls back to vision grounding; `take_screenshot` saves/copies/emits; parallel & chained actions proven in tests |
+| **M1 — Headless Daemon + Device Key Auth** | `oziel/daemon.py`, `oziel/pairing.py` (Ed25519/X25519 + SAS + short code + revoke), local WS + replay ring, desktop thin client | Pair a client via QR/short code + SAS match, execute commands, stream screenshot bytes, replay missed events after disconnect |
+| **M2 — Blind E2EE Relay + Mobile Web PWA** | Cloudflare Worker + Durable Object relay (`wss://`), `oziel.vercel.app` PWA (WebCrypto E2EE + Passkey unlock + AudioWorklet + Screenshot inbox + Kill switches) | Open URL on phone (no app install!), pair in <15 s with zero email/OAuth, talk to control laptop, receive screenshot, lock PC |
+| **M3 — Native Android Upgrade (Optional)** | Kotlin/Compose app sharing same E2EE protocol (screen-off Foreground Service + `BiometricPrompt` + hardware wake) | `<120 MB` idle / `<160 MB` active PSS RAM on 3 GB UMIDIGI A11 |
+| **M4 — ConPTY Coding Conductor (v2)** | `oziel/conductor.py` + Sessions tab on PWA/Android | Direct one real Claude Code session away from keyboard via phone |
 
 ---
 
-## 9. Out of Scope (v1)
+## 9. Non-Functional Budgets
 
-- Public multi-tenant cloud relay / user accounts / subscription billing (Tailscale/LAN covers v1 at `$0`).
-- iOS client (Android first; clean JSON/binary protocol keeps iOS easy later).
-- Full 60 FPS remote desktop video streaming (on-demand `eyes.py` snapshots + voice + UIA beats tiny-screen remote video on cellular).
-- Replacing `Spry` or building **Capstone #2 (Zero-Drop Voice Memory)** inside this repo (keep clean optional API seam later).
-
----
-
-## 10. Open Design Decisions to Confirm Before M2
-
-1. **Android transport encryption on LAN:** Require **Tailscale** (free WireGuard E2EE out of the box) as primary remote transport + self-signed pinned TLS on local LAN? *(Recommended: yes — zero third-party relay and real E2EE on day one.)*
-2. **Audio mode default on phone:** Default to `earbuds` (full-duplex barge-in) or `speakers` (echo-guard)? *(Recommended: detect Bluetooth/headset route automatically — earbuds full-duplex, built-in speaker echo-guard.)*
-3. **Destructive mobile approval:** Biometric-only for quick one-handed approvals, or **Biometric + typed/spoken go-phrase** for `run_command` / `delete`? *(Recommended: Biometric alone for medium-risk, Biometric + go-phrase for arbitrary `run_command` & `delete`.)*
+| Metric | Budget |
+|---|---|
+| **Host daemon idle RAM** | `< 350 MB` resident (no local LLM) |
+| **Audio uplink (silence)** | `0 KB/s` (gated locally in browser/phone) |
+| **Voice E2E latency** | `≤ 2.2 s` median via relay / `≤ 2.0 s` LAN |
+| **Screenshot send size** | `~70–120 KB` (`fast`) / `~220–450 KB` (`sharp`) |
+| **Reconnect + replay** | `≤ 3.0 s` after network switch |
+| **Auth / Privacy invariant** | `0` emails/passwords collected; `0` plaintext keys in relay; `0` unapproved risky commands |
+| **Platform fee** | `$0/mo` for users (free product, BYOK free-tier AI) |

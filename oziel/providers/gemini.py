@@ -18,12 +18,13 @@ from pathlib import Path
 
 import requests
 
+from oziel.providers import models
+
 API = "https://generativelanguage.googleapis.com/v1beta"
 
-# lite: measured 2026-09-01 — 3.5-flash threw 503s and adds ~1s for zero
-# quality gain on one-line replies and short transcripts
-CHAT_MODEL = "gemini-3.1-flash-lite"
-TTS_MODEL = "gemini-3.1-flash-tts-preview"
+# Centralized in oziel/providers/models.py
+CHAT_MODEL = models.CHAT_MODEL
+TTS_MODEL = models.TTS_MODEL
 
 # Gemini TTS measured ~4s per line vs Voxtral's 1.5s — but setup lines are
 # fixed strings, so a disk cache makes every replay instant.

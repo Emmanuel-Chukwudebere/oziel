@@ -1,0 +1,191 @@
+import threading
+import time
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+from PIL import Image
+
+from oziel import eyes, hands, live, memory, usage
+from oziel.providers import gemini, models
+
+
+class TestModelsAndMetering:
+    def test_single_source_of_truth(self):
+        assert live.MODEL == models.LIVE_MODEL
+        assert eyes.VISION_MODEL == models.VISION_MODEL
+        assert gemini.CHAT_MODEL == models.CHAT_MODEL
+        assert gemini.TTS_MODEL == models.TTS_MODEL
+        assert (usage.COST_PER_TOKEN_IN, usage.COST_PER_TOKEN_OUT) == models.live_pricing()
+        assert memory.models.MEMORY_MODEL == models.MEMORY_MODEL
+
+
+class TestEyesGeometryAndExport:
+    def test_norm_to_screen_primary_and_offset_monitor(self):
+        assert eyes.norm_to_screen(500, 500, (0, 0, 1920, 1080)) == (960, 540)
+        assert eyes.norm_to_screen(0, 1000, (-1920, 100, 1920, 1080)) == (-1920, 1180)
+        # Clamp out-of-bounds values cleanly
+        assert eyes.norm_to_screen(-50, 1200, (100, 200, 1000, 500)) == (100, 700)
+
+    def test_annotate_marks_draws_overlays(self):
+        img = Image.new("RGB", (400, 300), (20, 24, 30))
+        marked = eyes.annotate_marks(img, (100, 100, 400, 300), [
+            (150, 150, 250, 200, "Send"),
+            (300, 220, 380, 260, "Cancel"),
+        ])
+        assert marked.size == img.size
+        assert marked.tobytes() != img.tobytes()
+
+    def test_save_png_avoids_overwrite(self, tmp_path: Path):
+        img = Image.new("RGB", (64, 48), (12, 34, 56))
+        p1 = eyes.save_png(img, tmp_path, prefix="Shot")
+        p2 = eyes.save_png(img, tmp_path, prefix="Shot")
+        assert p1.exists() and p2.exists()
+        assert p1 != p2
+
+    def test_locate_target_parses_json_and_maps_pixels(self):
+        with patch.object(
+            eyes,
+            "_vision_call",
+            return_value='```json\n{"found": true, "x": 250, "y": 500, "label": "Send", "confidence": 0.94}\n```',
+        ):
+            res = eyes.locate_target(b"jpg", "Send button", (100, 200, 1000, 600), "fake-key")
+        assert res["found"] is True
+        assert res["x"] == 350
+        assert res["y"] == 500
+        assert res["label"] == "Send"
+        assert res["confidence"] == pytest.approx(0.94)
+
+    def test_locate_target_handles_not_found(self):
+        with patch.object(eyes, "_vision_call", return_value='{"found": false, "reason": "obscured"}'):
+            res = eyes.locate_target(b"jpg", "Hidden", (0, 0, 800, 600), "fake-key")
+        assert res["found"] is False
+        assert "obscured" in res["reason"]
+
+
+class TestScreenshotAndVisionClick:
+    def _make_hands(self, **kwargs):
+        with patch.object(hands._Apps, "_refresh", lambda self: self.ready.set()):
+            return hands.Hands(**kwargs)
+
+    def test_take_screenshot_saves_copies_and_sends(self, tmp_path: Path):
+        sent = []
+        h = self._make_hands(on_screenshot=lambda meta, data: sent.append((meta, data)))
+        fake_img = Image.new("RGB", (320, 240), (10, 20, 30))
+        with patch.object(eyes, "capture_image", return_value=(fake_img, (0, 0, 320, 240))), \
+             patch.object(hands, "_known", return_value=tmp_path), \
+             patch.object(hands.keys, "copy_image_dib") as mock_copy:
+            res = h.do_take_screenshot(save=True, copy=True, send_to_phone=True, mode="fast")
+
+        assert res["ok"] is True
+        assert Path(res["path"]).exists()
+        assert res["copied"] is True
+        mock_copy.assert_called_once()
+        assert res["sent_to_phone"] is True
+        assert len(sent) == 1
+        assert sent[0][0]["mime"] == "image/jpeg"
+        assert len(sent[0][1]) > 0
+
+    def test_click_at_gates_risky_visual_label(self):
+        h = self._make_hands()
+        fake_img = Image.new("RGB", (200, 200), (0, 0, 0))
+        with patch.object(h, "_gemini_key", return_value="fake-key"), \
+             patch.object(eyes, "screenshot_with_rect", return_value=(b"jpg", fake_img, (0, 0, 200, 200))), \
+             patch.object(eyes, "locate_target", return_value={"found": True, "x": 50, "y": 50, "label": "Pay Now", "confidence": 0.9}), \
+             patch.object(hands.keys, "click_at") as mock_click:
+            res = h.do_click_at(target="the orange button", can_confirm=True)
+
+        assert res["ok"] is False
+        assert res["status"] == "needs_go_phrase"
+        mock_click.assert_not_called()
+
+    def test_click_at_direct_coords(self):
+        h = self._make_hands()
+        with patch.object(hands.keys, "click_at") as mock_click:
+            res = h.do_click_at(x=420, y=310, button="double")
+        assert res["ok"] is True
+        assert res["source"] == "coords"
+        mock_click.assert_called_once_with(420, 310, button="double")
+
+
+class TestParallelAndChainExecution:
+    def _make_hands(self):
+        with patch.object(hands._Apps, "_refresh", lambda self: self.ready.set()):
+            return hands.Hands()
+
+    def test_chain_runs_independent_steps_in_parallel(self):
+        h = self._make_hands()
+        barrier = threading.Barrier(2, timeout=2.0)
+
+        def fake_call(name, args, confirmed=False, can_confirm=False):
+            if name in ("a", "b"):
+                barrier.wait()  # only succeeds if BOTH run concurrently
+                return {"ok": True, "tool": name}
+            return {"ok": True, "tool": name}
+
+        with patch.object(h, "call", side_effect=fake_call):
+            res = h.do_run_chain([
+                {"id": "s1", "tool": "a", "args": {}},
+                {"id": "s2", "tool": "b", "args": {}},
+                {"id": "s3", "tool": "c", "args": {}, "depends_on": ["s1", "s2"]},
+            ])
+
+        assert res["ok"] is True
+        assert set(res["waves"][0]) == {"s1", "s2"}
+        assert res["waves"][1] == ["s3"]
+
+    def test_chain_skips_dependent_step_on_failure(self):
+        h = self._make_hands()
+        ran = []
+
+        def fake_call(name, args, confirmed=False, can_confirm=False):
+            ran.append(name)
+            if name == "fail":
+                return {"ok": False, "error": "boom"}
+            return {"ok": True}
+
+        with patch.object(h, "call", side_effect=fake_call):
+            res = h.do_run_chain([
+                {"id": "s1", "tool": "fail", "args": {}, "on_error": "continue"},
+                {"id": "s2", "tool": "after", "args": {}, "depends_on": ["s1"]},
+            ])
+
+        assert res["ok"] is False
+        assert "after" not in ran
+        assert res["results"]["s2"]["skipped"] is True
+
+    def test_chain_pauses_on_needs_go_phrase(self):
+        h = self._make_hands()
+        ran = []
+
+        def fake_call(name, args, confirmed=False, can_confirm=False):
+            ran.append(name)
+            if name == "delete":
+                return {"ok": False, "status": "needs_go_phrase", "summary": "delete file"}
+            return {"ok": True}
+
+        with patch.object(h, "call", side_effect=fake_call):
+            res = h.do_run_chain([
+                {"id": "s1", "tool": "delete", "args": {}},
+                {"id": "s2", "tool": "after", "args": {}, "depends_on": ["s1"]},
+            ], can_confirm=True)
+
+        assert res["ok"] is False
+        assert res["status"] == "needs_go_phrase"
+        assert res["paused_at"] == "s1"
+        assert "after" not in ran
+
+    def test_chain_rejects_cycles(self):
+        h = self._make_hands()
+        with pytest.raises(ValueError, match="circular"):
+            h.do_run_chain([
+                {"id": "a", "tool": "status", "args": {}, "depends_on": ["b"]},
+                {"id": "b", "tool": "status", "args": {}, "depends_on": ["a"]},
+            ])
+
+    def test_ui_tools_sets_stay_consistent(self):
+        assert "click_at" in live.UI_TOOLS
+        assert "scroll" in live.UI_TOOLS
+        assert "click_at" in hands._UI_EXCLUSIVE
+        assert "run_chain" not in live.UI_TOOLS
+        assert "take_screenshot" not in live.UI_TOOLS

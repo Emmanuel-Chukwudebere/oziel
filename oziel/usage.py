@@ -13,12 +13,12 @@ These are rough — Google's pricing page is the source of truth.
 import time
 
 from oziel import config
+from oziel.providers import models
 
-# rough conversions: 16 kHz int16 mono → ~32 KB/s → 1 token/s
+# Raw PCM byte rates (NOT base64/JSON wire bytes)
 BYTES_PER_TOKEN_IN = 32_000       # owner's mic: 16 kHz × 2 bytes
 BYTES_PER_TOKEN_OUT = 48_000      # Oziel's voice: 24 kHz × 2 bytes
-COST_PER_TOKEN_IN = 0.70e-6       # $0.70 / 1M tokens
-COST_PER_TOKEN_OUT = 2.10e-6      # $2.10 / 1M tokens
+COST_PER_TOKEN_IN, COST_PER_TOKEN_OUT = models.live_pricing()
 
 
 class Meter:
