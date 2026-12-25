@@ -1,0 +1,10 @@
+{
+  "name": "Oziel Remote",
+  "short_name": "Oziel",
+  "description": "Control your Windows computer securely from your phone — zero email, E2EE tunnel.",
+  "start_url": "/remote/",
+  "display": "standalone",
+  "background_color": "#0b0d12",
+  "theme_color": "#0b0d12",
+  "icons": []
+}

@@ -1,0 +1,177 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<meta name="theme-color" content="#0b0d12">
+<title>Pair Laptop — Oziel Remote</title>
+<link rel="manifest" href="/manifest.webmanifest">
+<style>
+  :root {
+    --bg: #0b0d12; --surface: #12151d; --line: rgba(255,255,255,0.09);
+    --ink: #e8e6e1; --dim: #8a8f9c; --accent: #d4a24e; --ok: #5ec27f; --bad: #e06c65;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: var(--bg); color: var(--ink);
+    font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    min-height: 100dvh; display: flex; align-items: center; justify-content: center;
+    padding: 1.5rem;
+  }
+  .card {
+    width: 100%; max-width: 26rem; background: var(--surface);
+    border: 1px solid var(--line); border-radius: 18px; padding: 1.75rem;
+  }
+  h1 { font-family: ui-serif, Georgia, serif; font-weight: 400; font-size: 2rem; }
+  h1 em { font-style: normal; color: var(--accent); }
+  .sub { color: var(--dim); font-size: 0.92rem; line-height: 1.5; margin-top: 0.45rem; }
+  label { display: block; font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.08em; color: var(--dim); margin-top: 1.25rem; }
+  input {
+    width: 100%; margin-top: 0.45rem; padding: 0.85rem 0.95rem;
+    background: #0b0d12; border: 1px solid var(--line); border-radius: 12px;
+    color: var(--ink); font-family: ui-monospace, Consolas, monospace; font-size: 1rem;
+  }
+  input:focus { outline: none; border-color: var(--accent); }
+  .btn {
+    width: 100%; margin-top: 1.25rem; padding: 0.9rem 1rem; border: 0; border-radius: 12px;
+    background: var(--accent); color: #0b0d12; font-weight: 600; font-size: 0.98rem; cursor: pointer;
+  }
+  .btn.ghost { background: transparent; color: var(--ink); border: 1px solid var(--line); margin-top: 0.65rem; }
+  .sas-box {
+    display: none; margin-top: 1.25rem; padding: 1.15rem; border-radius: 14px;
+    background: #0b0d12; border: 1px solid rgba(212,162,78,0.45); text-align: center;
+  }
+  .sas-code { font-family: ui-monospace, Consolas, monospace; font-size: 2rem; letter-spacing: 0.14em; color: var(--accent); margin-top: 0.35rem; }
+  .msg { margin-top: 0.9rem; font-size: 0.88rem; color: var(--dim); min-height: 1.2em; }
+  .msg.ok { color: var(--ok); }
+  .msg.bad { color: var(--bad); }
+  .note { margin-top: 1.25rem; font-size: 0.8rem; color: var(--dim); line-height: 1.5; border-top: 1px solid var(--line); padding-top: 0.9rem; }
+  a { color: var(--accent); }
+</style>
+</head>
+<body>
+<main class="card">
+  <h1>Ozi<em>el</em> Pair</h1>
+  <p class="sub">Zero email. Zero password. Pair this browser directly to your Windows laptop with end-to-end encryption.</p>
+
+  <label for="shortCode">8-Character Pairing Code</label>
+  <input id="shortCode" type="text" placeholder="7K4M-9Q2P" maxlength="9" autocapitalize="characters" autocomplete="off">
+
+  <label for="deviceName">This Phone's Name</label>
+  <input id="deviceName" type="text" placeholder="My Phone Browser" maxlength="40">
+
+  <label for="relayUrl">Tunnel Relay URL</label>
+  <input id="relayUrl" type="url" placeholder="wss://relay.oziel.dev">
+
+  <button id="pairBtn" class="btn">Start Encrypted Handshake</button>
+
+  <div id="sasBox" class="sas-box">
+    <div style="font-size:0.78rem; color:var(--dim); text-transform:uppercase; letter-spacing:0.08em;">Match this code on your laptop</div>
+    <div id="sasCode" class="sas-code">----</div>
+    <button id="passkeyBtn" class="btn ghost">Enable Face ID / Fingerprint Unlock</button>
+    <a href="/remote/" class="btn" style="display:block; text-decoration:none; text-align:center;">Open Oziel Remote</a>
+  </div>
+
+  <p id="status" class="msg"></p>
+  <p class="note">Only an opaque encrypted tunnel connects your phone to your laptop. Already paired? <a href="/remote/">Open Remote</a>.</p>
+</main>
+
+<script type="module">
+  import {
+    b64uEncode,
+    deriveSasAndKey,
+    generateX25519Keypair,
+    parsePairingFragment,
+    registerDevicePasskey,
+    savePairing,
+  } from "/crypto.js";
+
+  const shortCodeEl = document.getElementById("shortCode");
+  const deviceNameEl = document.getElementById("deviceName");
+  const relayUrlEl = document.getElementById("relayUrl");
+  const pairBtn = document.getElementById("pairBtn");
+  const sasBox = document.getElementById("sasBox");
+  const sasCodeEl = document.getElementById("sasCode");
+  const passkeyBtn = document.getElementById("passkeyBtn");
+  const statusEl = document.getElementById("status");
+
+  const frag = parsePairingFragment(location.hash);
+  if (frag) {
+    if (frag.relay) relayUrlEl.value = frag.relay;
+    statusEl.textContent = `QR detected for laptop ${frag.hfp}. Enter the 8-char code shown on screen.`;
+    statusEl.className = "msg ok";
+  } else {
+    relayUrlEl.value = "wss://relay.oziel.dev";
+  }
+
+  pairBtn.addEventListener("click", async () => {
+    const code = shortCodeEl.value.trim().toUpperCase();
+    const name = deviceNameEl.value.trim() || "Phone Browser";
+    const relay = relayUrlEl.value.trim();
+    if (code.replace(/-/g, "").length !== 8) {
+      statusEl.textContent = "Enter the 8-character pairing code from your laptop.";
+      statusEl.className = "msg bad";
+      return;
+    }
+    pairBtn.disabled = true;
+    statusEl.textContent = "Generating device X25519 keypair…";
+    statusEl.className = "msg";
+    try {
+      const kp = await generateX25519Keypair();
+      if (frag && frag.eph && frag.pid) {
+        const { sas, sessionKey } = await deriveSasAndKey(
+          kp.privateKey, frag.eph, kp.publicKeyRaw, frag.pid
+        );
+        sasCodeEl.textContent = sas;
+        sasBox.style.display = "block";
+        savePairing({
+          v: 1,
+          host_id: frag.hfp,
+          pairing_id: frag.pid,
+          short_code: code,
+          device_name: name,
+          relay_url: relay,
+          client_pub: kp.publicKeyB64,
+          session_key_b64: b64uEncode(sessionKey),
+          sas,
+          paired_at: new Date().toISOString(),
+        });
+        statusEl.textContent = "Confirm the matching code on your laptop and tap Approve.";
+        statusEl.className = "msg ok";
+      } else {
+        savePairing({
+          v: 1,
+          short_code: code,
+          device_name: name,
+          relay_url: relay,
+          client_pub: kp.publicKeyB64,
+          paired_at: new Date().toISOString(),
+        });
+        statusEl.textContent = "Pairing key saved. Open Remote once your laptop QR is active.";
+        statusEl.className = "msg ok";
+        sasBox.style.display = "block";
+        sasCodeEl.textContent = code;
+      }
+    } catch (err) {
+      statusEl.textContent = `WebCrypto error: ${err.message}`;
+      statusEl.className = "msg bad";
+    } finally {
+      pairBtn.disabled = false;
+    }
+  });
+
+  passkeyBtn.addEventListener("click", async () => {
+    const res = await registerDevicePasskey(deviceNameEl.value.trim() || "Oziel Phone");
+    if (res.ok) {
+      passkeyBtn.textContent = "Passkey Enabled ✓";
+      passkeyBtn.disabled = true;
+      statusEl.textContent = "Biometric Passkey enabled for returning unlocks.";
+      statusEl.className = "msg ok";
+    } else {
+      statusEl.textContent = res.reason;
+      statusEl.className = "msg bad";
+    }
+  });
+</script>
+</body>
+</html>
