@@ -8,8 +8,14 @@ proof first:
 - guessing it: three wrong tries lock go-phrase actions for five minutes
 """
 import asyncio
+import json
+import os
+import tempfile
 import threading
 import time
+from pathlib import Path
+
+from oziel import config
 
 MAX_TRIES = 3
 LOCKOUT = 300  # seconds
@@ -41,27 +47,72 @@ def windows_hello(reason: str) -> bool | None:
 
 
 class Tries:
-    """Counts wrong go-phrases; enough in a row locks the gate for a while."""
+    """Counts wrong go-phrases; enough in a row locks the gate for a while.
 
-    def __init__(self):
+    Persists wrong-attempt count and lockout deadline to disk so restarting
+    Oziel cannot bypass an active lockout or reset failed attempts.
+    """
+
+    def __init__(self, state_path: Path | None = None):
         self._lock = threading.Lock()
+        self._state_path = state_path
         self._wrong = 0
         self._until = 0.0
+        self._load()
+
+    def _path(self) -> Path:
+        return self._state_path or (config.CONFIG_DIR / "guard_state.json")
+
+    def _load(self) -> None:
+        path = self._path()
+        if not path.exists():
+            return
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                self._wrong = max(0, int(data.get("wrong", 0)))
+                self._until = max(0.0, float(data.get("until", 0.0)))
+        except (OSError, json.JSONDecodeError, TypeError, ValueError):
+            self._wrong = 0
+            self._until = 0.0
+
+    def _persist(self) -> None:
+        path = self._path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = json.dumps({"wrong": self._wrong, "until": self._until})
+        fd, tmp_name = tempfile.mkstemp(prefix=".guard.", suffix=".tmp", dir=path.parent)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(payload)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_name, path)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
 
     def locked_for(self) -> int:
         """Seconds of lockout left (0 = open)."""
-        return max(0, int(self._until - time.time()))
+        with self._lock:
+            left = int(self._until - time.time())
+            return max(0, left)
 
     def wrong(self) -> bool:
         """Record a miss; True when that one triggered the lockout."""
         with self._lock:
             self._wrong += 1
+            triggered = False
             if self._wrong >= MAX_TRIES:
                 self._wrong = 0
                 self._until = time.time() + LOCKOUT
-                return True
-            return False
+                triggered = True
+            self._persist()
+            return triggered
 
     def right(self):
         with self._lock:
             self._wrong = 0
+            self._until = 0.0
+            self._persist()

@@ -1,17 +1,23 @@
-"""Synthetic keyboard input, and getting focus to where it should land.
+"""Synthetic keyboard & mouse input, DPI awareness, and focus helpers.
 
 Windows delivers keystrokes to whatever window has focus at that instant.
 Callers aim text with touch.type_into, which checks focus between batches;
-this module only knows how to press keys.
+this module handles low-level keyboard, mouse, DPI scaling, and DIB image
+clipboard copy.
 """
 import ctypes
 import ctypes.wintypes as wt
+import io
 import time
 
+import win32api
+import win32clipboard
+import win32con
 import win32gui
 
 _user32 = ctypes.windll.user32
 _EXT, _UP, _UNICODE = 0x0001, 0x0002, 0x0004
+_dpi_ready = False
 
 VK = {
     "ctrl": 0x11, "control": 0x11, "shift": 0x10, "alt": 0x12, "win": 0x5B,
@@ -21,6 +27,35 @@ VK = {
     "right": 0x27, "down": 0x28, "print screen": 0x2C,
     **{f"f{i}": 0x6F + i for i in range(1, 13)},
 }
+
+
+def enable_dpi_awareness() -> bool:
+    """Opt into Per-Monitor DPI Awareness v2 so UIA bounding rects, mss
+    captures, and SetCursorPos all share exact physical screen pixels on
+    125% / 150% / 200% Windows display scaling."""
+    global _dpi_ready
+    if _dpi_ready:
+        return True
+    try:
+        # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 == -4
+        if _user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4)):
+            _dpi_ready = True
+            return True
+    except Exception:
+        pass
+    try:
+        if ctypes.windll.shcore.SetProcessDpiAwareness(2) == 0:
+            _dpi_ready = True
+            return True
+    except Exception:
+        pass
+    try:
+        if _user32.SetProcessDPIAware():
+            _dpi_ready = True
+            return True
+    except Exception:
+        pass
+    return False
 
 
 def tap(*vks: int, times: int = 1):
@@ -64,6 +99,71 @@ def send_text(text: str):
         seq[i].type = 1
         seq[i].ki = _KEYBDINPUT(vk, scan, flags, 0, 0)
     _user32.SendInput(len(events), seq, ctypes.sizeof(_INPUT))
+
+
+def move_to(x: int, y: int) -> None:
+    enable_dpi_awareness()
+    win32api.SetCursorPos((int(x), int(y)))
+
+
+def click_at(x: int, y: int, button: str = "left", restore_cursor: bool = False) -> None:
+    """Click physical screen coordinates (left | right | middle | double)."""
+    enable_dpi_awareness()
+    btn = (button or "left").lower()
+    if btn not in ("left", "right", "middle", "double"):
+        raise ValueError(f"unknown mouse button {button!r}")
+    before = win32api.GetCursorPos() if restore_cursor else None
+    win32api.SetCursorPos((int(x), int(y)))
+    time.sleep(0.03)
+    if btn == "right":
+        down, up = win32con.MOUSEEVENTF_RIGHTDOWN, win32con.MOUSEEVENTF_RIGHTUP
+        clicks = 1
+    elif btn == "middle":
+        down, up = win32con.MOUSEEVENTF_MIDDLEDOWN, win32con.MOUSEEVENTF_MIDDLEUP
+        clicks = 1
+    else:
+        down, up = win32con.MOUSEEVENTF_LEFTDOWN, win32con.MOUSEEVENTF_LEFTUP
+        clicks = 2 if btn == "double" else 1
+    for i in range(clicks):
+        win32api.mouse_event(down, 0, 0)
+        win32api.mouse_event(up, 0, 0)
+        if i + 1 < clicks:
+            time.sleep(0.05)
+    if before is not None:
+        time.sleep(0.05)
+        win32api.SetCursorPos(before)
+
+
+def scroll_at(x: int, y: int, direction: str = "down", amount: int = 5) -> None:
+    """Scroll mouse wheel vertically or horizontally at physical (x, y)."""
+    enable_dpi_awareness()
+    d = (direction or "down").lower()
+    if d not in ("up", "down", "left", "right"):
+        raise ValueError(f"unknown scroll direction {direction!r}")
+    ticks = max(1, min(30, int(amount)))
+    win32api.SetCursorPos((int(x), int(y)))
+    time.sleep(0.02)
+    wheel = 120 * ticks
+    if d in ("up", "down"):
+        delta = wheel if d == "up" else -wheel
+        win32api.mouse_event(win32con.MOUSEEVENTF_WHEEL, 0, 0, delta, 0)
+    else:
+        delta = wheel if d == "right" else -wheel
+        win32api.mouse_event(win32con.MOUSEEVENTF_HWHEEL, 0, 0, delta, 0)
+
+
+def copy_image_dib(pil_img) -> None:
+    """Place a PIL Image onto the Windows clipboard as CF_DIB so the user
+    (or Oziel via Ctrl+V) can paste screenshots directly into any chat app."""
+    buf = io.BytesIO()
+    pil_img.convert("RGB").save(buf, "BMP")
+    dib = buf.getvalue()[14:]  # strip 14-byte BMP file header
+    win32clipboard.OpenClipboard()
+    try:
+        win32clipboard.EmptyClipboard()
+        win32clipboard.SetClipboardData(win32con.CF_DIB, dib)
+    finally:
+        win32clipboard.CloseClipboard()
 
 
 def focus(hwnd: int, tries: int = 4) -> bool:

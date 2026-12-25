@@ -12,3 +12,7 @@ winrt-runtime
 winrt-Windows.Foundation
 winrt-Windows.Media.Control
 winrt-Windows.Security.Credentials.UI
+mss>=10.0
+pystray>=0.19
+pillow>=10.0
+pytest>=8.0

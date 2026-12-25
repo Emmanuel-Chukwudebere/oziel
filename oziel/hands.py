@@ -12,6 +12,7 @@ sees or passes the phrase.
 File actions stay inside the owner's profile folders; nothing touches
 system folders, AppData, or the profile root itself.
 """
+import concurrent.futures
 import contextlib
 import ctypes
 import difflib
@@ -37,9 +38,11 @@ import win32process
 from pycaw.pycaw import AudioUtilities
 from win32com.shell import shell, shellcon
 
-from oziel import config, keys, touch
+from oziel import config, eyes, keys, secrets, touch
 
 BIG_MOVE = 20  # moving more files than this needs the go-phrase
+MAX_DELETE = 10  # refuse accidental bulk deletes without explicit allow_bulk=True
+TRASH_DIR = config.CONFIG_DIR / "trash"
 APPS_CACHE = config.CONFIG_DIR / "apps.json"
 
 # ---- keys ----
@@ -150,10 +153,48 @@ _SAFE_WORDS = {"ipconfig", "hostname", "whoami", "systeminfo", "ping",
                "tasklist", "where.exe", "winget", "dir", "ls", "echo"}
 _SAFE_WINGET = re.compile(r"^winget\s+(search|list|show|--version)\b", re.I)
 
+# Dangerous operators, subshells, static .NET calls, network/shell launchers,
+# mutating verbs, and process-cmdline leaks.
+_BLOCKED_CMD = re.compile(
+    r"[>`$@&{}\[\]\n\r]|::|\|\||"
+    r"\binvoke-|\biex\b|-encodedcommand|\b-enc\b|\bstart-process\b|"
+    r"\bset-|\bremove-|\bnew-|\bstop-|\bcopy-|\bmove-|\brename-|\bclear-|"
+    r"\badd-|\bout-file\b|\bexport-|\bwrite-|\bformat-volume\b|"
+    r"\bget-credential\b|\bget-secret(?:info|vault)?\b|"
+    r"\bwin32_process\b|\bcommandline\b|-includeusername\b|"
+    r"\b(?:cmd|curl|wget|powershell|pwsh|certutil|bitsadmin|netsh|rundll32|mshta|wmic)(?:\.exe)?\b|"
+    r"\b(?:iwr|irm)\b|"
+    r"\b(?:env|variable|function|hklm|hkcu|cert)\s*:",
+    re.I,
+)
+
+# Secret files & directories that must never be read without owner confirmation.
+_SENSITIVE_PATH = re.compile(
+    r"(?:appdata|"
+    r"oziel[/\\](?:config|secrets|devices|audit|memory|guard_state)|"
+    r"(?:^|[\s/\\])\.env(?:\b|\.|[\s]|$)|"
+    r"(?:^|[\s/\\])\.(?:ssh|aws|gnupg|kube)(?:\b|[/\\]|$)|"
+    r"(?:^|[\s/\\])\.(?:netrc|npmrc|pypirc|git-credentials)\b|"
+    r"\b(?:id_rsa|id_ed25519|id_ecdsa|id_dsa|authorized_keys|known_hosts)\b|"
+    r"\.(?:pem|key|pfx|p12|kdbx|dpapi)\b|"
+    r"\bsecrets?\.(?:json|dpapi|ya?ml|toml|txt|env)\b|"
+    r"\bcredentials?(?:\.json|\.xml)?\b|"
+    r"\bconfig\.json\b|"
+    r"system32[/\\]config\b|"
+    r"\bntuser\.dat\b)",
+    re.I,
+)
+
 
 def _read_only(command: str) -> bool:
-    if re.search(r"[>`$@{}]|&&|\|\||\binvoke-|\biex\b|-encodedcommand|start-process"
-                 r"|\bset-|\bremove-|\bnew-|\bstop-|\bcopy-|\bmove-|\brename-", command, re.I):
+    if not command or not command.strip():
+        return False
+    if _BLOCKED_CMD.search(command):
+        return False
+    # Strip quotes and normalize slashes so quoted or slash-swapped secret paths
+    # cannot evade _SENSITIVE_PATH.
+    norm_path = command.replace('"', " ").replace("'", " ").replace("\\", "/")
+    if _SENSITIVE_PATH.search(norm_path):
         return False
     for seg in re.split(r"[|;]", command):
         seg = seg.strip()
@@ -188,6 +229,19 @@ def _known(name: str) -> Path:
 HOME = Path.home()
 
 
+def _assert_inside_home(target: Path) -> Path:
+    """Resolve target and enforce strict containment inside HOME, excluding
+    AppData (prevents sibling-prefix bypasses like C:\\Users\\name2)."""
+    p = target.resolve()
+    home = HOME.resolve()
+    if p != home and home not in p.parents:
+        raise ValueError(f"{p} is outside your folders — I only touch those")
+    appdata = home / "AppData"
+    if p == appdata or appdata in p.parents:
+        raise ValueError("app data is off limits")
+    return p
+
+
 def resolve(where: str) -> Path:
     """'downloads', 'documents/invoices', or a full path inside the profile.
     Raises ValueError for anything outside it."""
@@ -204,12 +258,7 @@ def resolve(where: str) -> Path:
         p = Path(raw)
         if not p.is_absolute():
             p = _known("documents") / raw
-    p = p.resolve()
-    if p != HOME and HOME not in p.parents:
-        raise ValueError(f"{p} is outside your folders — I only touch those")
-    if (HOME / "AppData") == p or (HOME / "AppData") in p.parents:
-        raise ValueError("app data is off limits")
-    return p
+    return _assert_inside_home(p)
 
 
 def _pick(folder: Path, pattern: str) -> list[Path]:
@@ -231,12 +280,89 @@ def _names(paths: list[Path], n: int = 5) -> str:
     return shown + (f" and {len(paths) - n} more" if len(paths) > n else "")
 
 
+_DANGEROUS_PATTERNS = {"*", "*.*", "?", "??", ".", "..", "**"}
+
+
+def _pick_exact_or_safe(folder: Path, pattern: str, allow_glob: bool = False) -> tuple[list[Path], bool]:
+    """Safe selector for destructive ops (delete).
+
+    Returns (matches, ambiguous). Never expands a bare word into *word*
+    silently for mass deletion, and rejects bare wildcard wipes.
+    """
+    raw = (pattern or "").strip()
+    if not raw:
+        return [], False
+    if raw in _DANGEROUS_PATTERNS:
+        raise ValueError(f"refusing bare wildcard delete pattern {raw!r} — name the exact file")
+
+    has_glob = any(ch in raw for ch in "*?[")
+    if has_glob and not allow_glob:
+        # Check if user explicitly asked for a narrow extension glob like "*.tmp"
+        if re.fullmatch(r"\*\.[A-Za-z0-9]{1,8}", raw):
+            matches = sorted(p for p in folder.iterdir()
+                             if fnmatch.fnmatch(p.name.lower(), raw.lower()))
+            return matches, len(matches) > 1
+        raise ValueError(f"refusing glob delete pattern {raw!r} without allow_glob=True")
+
+    if not has_glob:
+        # 1) Exact match (case-sensitive or case-insensitive)
+        exact = folder / raw
+        if exact.exists():
+            return [exact], False
+        ci = [p for p in folder.iterdir() if p.name.lower() == raw.lower()]
+        if len(ci) == 1:
+            return ci, False
+        # 2) Substring match — ONLY auto-select if uniquely identifies 1 item
+        sub = sorted(p for p in folder.iterdir() if raw.lower() in p.name.lower())
+        if len(sub) <= 1:
+            return sub, False
+        return sub, True
+
+    matches = sorted(p for p in folder.iterdir()
+                     if fnmatch.fnmatch(p.name.lower(), raw.lower()))
+    return matches, False
+
+
+def _trash_root() -> Path:
+    TRASH_DIR.mkdir(parents=True, exist_ok=True)
+    return TRASH_DIR
+
+
+def _move_to_trash(paths: list[Path]) -> tuple[str, list[dict]]:
+    """Quarantine deleted items under %APPDATA%\\Oziel\\trash\\<batch_id> with
+    a manifest so undo_delete can restore every item reliably (even OneDrive /
+    long paths where SHFileOperation may fail or permanently unlink)."""
+    batch_id = time.strftime("%Y%m%d_%H%M%S") + "_" + str(int(time.time() * 1000) % 10000)
+    batch_dir = _trash_root() / batch_id
+    batch_dir.mkdir(parents=True, exist_ok=True)
+    items = []
+    for idx, p in enumerate(paths):
+        dst_name = f"{idx:03d}__{p.name}"
+        dst = batch_dir / dst_name
+        is_dir = p.is_dir()
+        shutil.move(str(p), str(dst))
+        items.append({
+            "orig": str(p),
+            "trashed": dst_name,
+            "name": p.name,
+            "is_dir": is_dir,
+        })
+    manifest = {
+        "batch_id": batch_id,
+        "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "count": len(items),
+        "items": items,
+    }
+    (batch_dir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    return batch_id, items
+
+
 def _recycle(paths: list[Path]):
-    """To the Recycle Bin (undoable), never a hard delete."""
+    """To the Recycle Bin (undoable), properly double-null-terminated."""
     flags = (shellcon.FOF_ALLOWUNDO | shellcon.FOF_NOCONFIRMATION
              | shellcon.FOF_SILENT | shellcon.FOF_NOERRORUI)
-    res, aborted = shell.SHFileOperation(
-        (0, shellcon.FO_DELETE, "\0".join(str(p) for p in paths), None, flags))
+    pfrom = "\0".join(str(p.resolve()) for p in paths) + "\0\0"
+    res, aborted = shell.SHFileOperation((0, shellcon.FO_DELETE, pfrom, None, flags))
     if res or aborted:
         raise OSError(f"the Recycle Bin refused (code {res})")
 
@@ -321,10 +447,19 @@ def _windows() -> list[tuple[int, str, str]]:
 
 
 # ---- the executor ----
+_UI_EXCLUSIVE = frozenset({
+    "type_text", "fix_text", "press_keys", "click", "click_at", "scroll",
+    "window", "open_app", "open_website", "close_app", "read_text",
+    "list_controls", "clipboard",
+})
+
+
 class Hands:
-    def __init__(self, on_notice=None):
+    def __init__(self, on_notice=None, on_screenshot=None):
         self.apps = _Apps()
-        self.on_notice = on_notice  # callable(text): a timer rang
+        self.on_notice = on_notice          # callable(text): a timer rang
+        self.on_screenshot = on_screenshot  # callable(meta: dict, data: bytes)
+        self._ui_lock = threading.Lock()
 
     def call(self, name: str, args: dict, confirmed: bool = False,
              can_confirm: bool = False) -> dict:
@@ -608,28 +743,333 @@ class Hands:
         return {"ok": True, "window": title, "fields": fields[:20],
                 "clickable": clicks[:50], "more": len(clicks) > 50}
 
-    def do_click(self, into: str, target: str, confirmed=False, can_confirm=False, **_):
-        """Press a button, link, tab or menu item by its name."""
+    def do_look(self, question: str = "What is on the screen?",
+               into: str = "", mode: str = "sharp", monitor: str = "primary",
+               mark_controls: bool = False, **_):
+        """Take a screenshot and ask Gemini what it sees (supports sharp mode,
+        multi-monitor, and optional Set-of-Mark control numbering)."""
+        hwnd = None
+        title = "the screen"
+        if into:
+            hwnd, title = self._target(into)
+        mon = int(monitor) if str(monitor).isdigit() else monitor
+        img, rect = eyes.capture_image(hwnd=hwnd, monitor=mon)
+        send_img = img
+        marked_count = 0
+        if mark_controls and hwnd:
+            try:
+                with _com():
+                    u = touch.uia()
+                    boxes = touch.control_boxes(u, hwnd, touch.BROAD_CLICKABLE, limit=50)
+                if boxes:
+                    send_img = eyes.annotate_marks(img, rect, boxes)
+                    marked_count = len(boxes)
+            except Exception:
+                pass
+        jpeg = eyes._compress(send_img, mode=mode if mode in eyes.MODES else "sharp")
+        kb = len(jpeg) / 1024
+        key = self._gemini_key()
+        if not key:
+            return {"ok": False, "error": "no Gemini key for vision"}
+        desc = eyes.describe(jpeg, question, key)
+        res = {"ok": True, "window": title, "size_kb": round(kb),
+               "mode": mode, "description": desc[:2000]}
+        if marked_count:
+            res["marked_controls"] = marked_count
+        return res
+
+    def do_take_screenshot(
+        self,
+        into: str = "",
+        monitor: str = "primary",
+        save: bool = True,
+        copy: bool = False,
+        send_to_phone: bool = False,
+        mode: str = "sharp",
+        **_
+    ):
+        """Capture a screenshot and save to Pictures/Oziel, copy to clipboard
+        (CF_DIB for instant Ctrl+V), and/or push bytes to the connected phone."""
+        hwnd = None
+        title = "screen"
+        if into:
+            hwnd, title = self._target(into)
+        mon = int(monitor) if str(monitor).isdigit() else monitor
+        img, rect = eyes.capture_image(hwnd=hwnd, monitor=mon)
+        out = {
+            "ok": True,
+            "window": title,
+            "width": img.size[0],
+            "height": img.size[1],
+            "rect": list(rect),
+        }
+        if save:
+            folder = _known("pictures") / "Oziel"
+            path = eyes.save_png(img, folder)
+            out["path"] = str(path)
+        if copy:
+            keys.copy_image_dib(img)
+            out["copied"] = True
+        if send_to_phone:
+            jpeg = eyes._compress(img, mode=mode if mode in eyes.MODES else "sharp")
+            meta = {
+                "window": title,
+                "width": img.size[0],
+                "height": img.size[1],
+                "size_kb": round(len(jpeg) / 1024),
+                "mime": "image/jpeg",
+                "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
+            }
+            if self.on_screenshot:
+                self.on_screenshot(meta, jpeg)
+                out["sent_to_phone"] = True
+                out["size_kb"] = meta["size_kb"]
+            else:
+                out["sent_to_phone"] = False
+                out["note"] = "no phone connected right now; saved locally" if save else "no phone connected right now"
+        return out
+
+    # needs the key without going through the Api class
+    @staticmethod
+    def _gemini_key():
+        return secrets.get_gemini_key()
+
+    def do_click(self, into: str, target: str, button: str = "left",
+                 use_vision: bool = True, confirmed=False, can_confirm=False, **_):
+        """Press a control by name: strict UIA -> broad UIA (Electron/canvas) ->
+        DPI-aware Gemini Vision coordinate grounding fallback."""
         hwnd, title = self._target(into)
+        if not confirmed and RISKY_CLICK.search(target or ""):
+            return self._gate(f"click '{target}' in {title}", can_confirm)
+        hit = None
+        near = []
         with _com():
             u = touch.uia()
             hit = (touch.find(u, hwnd, target, touch.CLICKABLE)
-                   or touch.find(u, hwnd, target, touch.FIELDS))
-            if not hit:
-                names = [n for _e, _k, n in touch.controls(u, hwnd, touch.CLICKABLE) if n]
-                near = difflib.get_close_matches(target, names, n=8, cutoff=0.3) or names[:15]
-                return {"ok": False, "error": f"nothing called {target!r} in {title!r}",
-                        "there": near}
-            el, kind, name = hit
-            if not confirmed and RISKY_CLICK.search(name):
-                return self._gate(f"click '{name}' in {title}", can_confirm)
-            how = touch.press(el, hwnd)
-            time.sleep(0.8)
-        now = win32gui.GetWindowText(hwnd) if _alive(hwnd) else None
-        return {"ok": True, "clicked": f"{name} ({kind})", "how": how,
-                "window_now": now or "closed",
-                "changed": now != title,
-                "note": "to confirm the effect, read_text or list_controls"}
+                   or touch.find(u, hwnd, target, touch.FIELDS)
+                   or touch.find(u, hwnd, target, touch.BROAD_CLICKABLE))
+            if hit:
+                el, kind, name = hit
+                if not confirmed and RISKY_CLICK.search(name):
+                    return self._gate(f"click '{name}' in {title}", can_confirm)
+                how = touch.press(el, hwnd, button=button)
+                time.sleep(0.7)
+                now = win32gui.GetWindowText(hwnd) if _alive(hwnd) else None
+                return {
+                    "ok": True, "clicked": f"{name} ({kind})", "how": how,
+                    "source": "uia", "window_now": now or "closed",
+                    "changed": now != title,
+                    "note": "to confirm the effect, read_text, list_controls, or look",
+                }
+            names = [n for _e, _k, n in touch.controls(u, hwnd, touch.BROAD_CLICKABLE) if n]
+            near = difflib.get_close_matches(target, names, n=8, cutoff=0.3) or names[:15]
+
+        # Visual grounding fallback for canvas / Electron / custom-drawn apps
+        if use_vision:
+            key = self._gemini_key()
+            if key:
+                keys.focus(hwnd)
+                time.sleep(0.15)
+                jpeg, _img, rect = eyes.screenshot_with_rect(hwnd=hwnd, mode="sharp")
+                loc = eyes.locate_target(jpeg, target, rect, key)
+                if loc.get("found"):
+                    if not confirmed and RISKY_CLICK.search(loc.get("label", "")):
+                        return self._gate(f"click '{loc['label']}' in {title}", can_confirm)
+                    keys.click_at(loc["x"], loc["y"], button=button)
+                    time.sleep(0.7)
+                    now = win32gui.GetWindowText(hwnd) if _alive(hwnd) else None
+                    return {
+                        "ok": True,
+                        "clicked": f"{loc['label']} (vision)",
+                        "how": f"vision_click_{button}",
+                        "source": "vision",
+                        "coords": [loc["x"], loc["y"]],
+                        "confidence": loc["confidence"],
+                        "window_now": now or "closed",
+                        "changed": now != title,
+                    }
+        return {"ok": False, "error": f"nothing called {target!r} in {title!r}",
+                "there": near}
+
+    def do_click_at(self, x: int | None = None, y: int | None = None,
+                    target: str = "", into: str = "", button: str = "left",
+                    confirmed=False, can_confirm=False, **_):
+        """Click exact physical screen coordinates OR locate a visual target
+        on screen/window with Gemini Vision and click its center."""
+        if target and not confirmed and RISKY_CLICK.search(target):
+            return self._gate(f"click '{target}'", can_confirm)
+        hwnd = None
+        title = "the screen"
+        if into:
+            hwnd, title = self._target(into)
+            keys.focus(hwnd)
+            time.sleep(0.15)
+        if x is None or y is None:
+            if not target:
+                raise ValueError("give either (x, y) coordinates or a visual target")
+            key = self._gemini_key()
+            if not key:
+                return {"ok": False, "error": "no Gemini key for visual click"}
+            jpeg, _img, rect = eyes.screenshot_with_rect(hwnd=hwnd, mode="sharp")
+            loc = eyes.locate_target(jpeg, target, rect, key)
+            if not loc.get("found"):
+                return {"ok": False, "error": f"couldn't see {target!r} in {title}",
+                        "reason": loc.get("reason")}
+            if not confirmed and RISKY_CLICK.search(loc.get("label", "")):
+                return self._gate(f"click '{loc['label']}' in {title}", can_confirm)
+            x, y = loc["x"], loc["y"]
+            label = loc["label"]
+            source = "vision"
+        else:
+            label = f"({int(x)}, {int(y)})"
+            source = "coords"
+        keys.click_at(int(x), int(y), button=button)
+        return {"ok": True, "clicked": label, "source": source,
+                "coords": [int(x), int(y)], "button": button, "window": title}
+
+    def do_scroll(self, direction: str = "down", amount: int = 5,
+                  into: str = "", **_):
+        """Scroll inside a named window or at the center of the primary screen."""
+        hwnd = None
+        title = "the screen"
+        if into:
+            hwnd, title = self._target(into)
+            keys.focus(hwnd)
+            rect = eyes.window_rect(hwnd)
+            if rect:
+                cx, cy = (rect[0] + rect[2]) // 2, (rect[1] + rect[3]) // 2
+            else:
+                cx, cy = 640, 360
+        else:
+            _img, mon = eyes.capture_image(monitor="primary")
+            cx, cy = mon[0] + mon[2] // 2, mon[1] + mon[3] // 2
+        keys.scroll_at(cx, cy, direction=direction, amount=amount)
+        return {"ok": True, "window": title, "direction": direction, "amount": int(amount)}
+
+    def do_run_chain(self, steps: list, confirmed=False, can_confirm=False, **_):
+        """Execute a DAG of actions with parallel waves and dependency gating.
+
+        Each step: {"id": "s1", "tool": "open_app", "args": {...},
+                    "depends_on": ["s0"], "on_error": "stop" | "continue"}.
+        Independent ready steps run simultaneously; UI-exclusive steps serialize
+        automatically. Stops downstream branches on failure or needs_go_phrase.
+        """
+        if not isinstance(steps, list) or not steps:
+            raise ValueError("steps must be a non-empty list")
+        if len(steps) > 12:
+            raise ValueError("chains are capped at 12 steps")
+
+        norm_steps = []
+        seen_ids = set()
+        for idx, raw in enumerate(steps):
+            if not isinstance(raw, dict):
+                raise ValueError(f"step {idx} must be an object")
+            sid = str(raw.get("id") or f"s{idx + 1}")
+            if sid in seen_ids:
+                raise ValueError(f"duplicate step id {sid!r}")
+            seen_ids.add(sid)
+            tool = str(raw.get("tool") or "").strip()
+            if not tool or tool == "run_chain":
+                raise ValueError(f"invalid step tool {tool!r}")
+            args = raw.get("args") or {}
+            if not isinstance(args, dict):
+                raise ValueError(f"step {sid!r} args must be an object")
+            deps = [str(d) for d in (raw.get("depends_on") or [])]
+            on_error = str(raw.get("on_error") or "stop").lower()
+            norm_steps.append({
+                "id": sid, "tool": tool, "args": args,
+                "depends_on": deps, "on_error": on_error,
+            })
+
+        for st in norm_steps:
+            missing = [d for d in st["depends_on"] if d not in seen_ids]
+            if missing:
+                raise ValueError(f"step {st['id']!r} depends on unknown step(s): {missing}")
+
+        remaining = {st["id"]: st for st in norm_steps}
+        results: dict[str, dict] = {}
+        waves: list[list[str]] = []
+        halted = False
+        pending_gate = None
+
+        def _exec_step(st: dict) -> dict:
+            if st["tool"] in _UI_EXCLUSIVE:
+                with self._ui_lock:
+                    return self.call(st["tool"], st["args"],
+                                     confirmed=confirmed, can_confirm=can_confirm)
+            return self.call(st["tool"], st["args"],
+                             confirmed=confirmed, can_confirm=can_confirm)
+
+        while remaining and not halted:
+            ready = [
+                st for st in remaining.values()
+                if all(d in results for d in st["depends_on"])
+            ]
+            if not ready:
+                raise ValueError("circular dependency in chain steps")
+
+            # Skip steps whose prerequisite failed
+            runnable = []
+            for st in ready:
+                bad_deps = [d for d in st["depends_on"] if not results[d].get("ok")]
+                if bad_deps:
+                    results[st["id"]] = {
+                        "ok": False, "skipped": True,
+                        "error": f"skipped because prerequisite failed: {bad_deps}",
+                    }
+                    remaining.pop(st["id"], None)
+                else:
+                    runnable.append(st)
+
+            if not runnable:
+                continue
+
+            waves.append([st["id"] for st in runnable])
+            if len(runnable) == 1:
+                st = runnable[0]
+                results[st["id"]] = _exec_step(st)
+                remaining.pop(st["id"], None)
+            else:
+                with concurrent.futures.ThreadPoolExecutor(
+                    max_workers=min(len(runnable), 6)
+                ) as pool:
+                    fut_map = {pool.submit(_exec_step, st): st for st in runnable}
+                    for fut in concurrent.futures.as_completed(fut_map):
+                        st = fut_map[fut]
+                        try:
+                            results[st["id"]] = fut.result()
+                        except Exception as e:
+                            results[st["id"]] = {"ok": False, "error": str(e)}
+                        remaining.pop(st["id"], None)
+
+            for st in runnable:
+                res = results[st["id"]]
+                if res.get("status") == "needs_go_phrase":
+                    pending_gate = {"step": st["id"], "summary": res.get("summary")}
+                    halted = True
+                    break
+                if not res.get("ok") and st["on_error"] == "stop":
+                    halted = True
+                    break
+
+        if pending_gate:
+            return {
+                "ok": False,
+                "status": "needs_go_phrase",
+                "summary": pending_gate["summary"],
+                "paused_at": pending_gate["step"],
+                "waves": waves,
+                "results": results,
+            }
+
+        all_ok = all(r.get("ok") for r in results.values()) and not remaining
+        return {
+            "ok": all_ok,
+            "completed": len(results),
+            "remaining": list(remaining.keys()),
+            "waves": waves,
+            "results": results,
+        }
 
     def do_clipboard(self, action: str, text: str = "", **_):
         win32clipboard.OpenClipboard()
@@ -701,8 +1141,8 @@ class Hands:
             r = _ps(command, timeout=timeout)
         except subprocess.TimeoutExpired:
             return {"ok": False, "error": f"still running after {timeout}s — gave up waiting"}
-        out = (r.stdout or "").strip()
-        err = (r.stderr or "").strip()
+        out = secrets.redact((r.stdout or "").strip())
+        err = secrets.redact((r.stderr or "").strip())
         res = {"ok": r.returncode == 0, "output": out[-1500:]}
         if err:
             res["errors"] = err[-600:]
@@ -798,7 +1238,9 @@ class Hands:
                 "newest_first": [p.name + ("/" if p.is_dir() else "") for p in items[:25]]}
 
     def do_make_folder(self, where: str, name: str, **_):
-        target = resolve(where) / name
+        if not name or name.strip() in ("", ".", "..") or ".." in name or "/" in name or "\\" in name:
+            raise ValueError("folder names can't contain paths — just the name")
+        target = _assert_inside_home(resolve(where) / name)
         if target.exists():
             return {"ok": True, "note": "already exists", "path": str(target)}
         target.mkdir(parents=True)
@@ -844,19 +1286,125 @@ class Hands:
             out["skipped_existing"] = skipped[:10]
         return out
 
-    def do_delete(self, where: str, pattern: str,
-                  confirmed=False, can_confirm=False, **_):
+    def do_delete(self, where: str, pattern: str, allow_glob: bool = False,
+                  allow_bulk: bool = False, confirmed=False, can_confirm=False, **_):
+        """Safely quarantine matching item(s) into Oziel's undoable trash.
+
+        Refuses bare wildcards ('*', '*.*'), pauses when a partial name matches
+        multiple files (so it never wipes a folder by accident), caps batch size
+        unless allow_bulk=True, and always supports undo_delete.
+        """
         folder = resolve(where)
         if folder == HOME:
             raise ValueError("pick a folder, not the whole profile")
-        found = _pick(folder, pattern)
+        found, ambiguous = _pick_exact_or_safe(folder, pattern, allow_glob=allow_glob)
         if not found:
             return {"ok": False, "error": f"nothing in {folder.name} matches {pattern!r}"}
+        if ambiguous:
+            return {
+                "ok": False,
+                "status": "ambiguous",
+                "count": len(found),
+                "matches": [p.name + ("/" if p.is_dir() else "") for p in found[:20]],
+                "error": (
+                    f"{pattern!r} matched {len(found)} items in {folder.name} — "
+                    "nothing was deleted. Ask the owner which exact name to delete."
+                ),
+            }
+        if len(found) > MAX_DELETE and not allow_bulk:
+            return {
+                "ok": False,
+                "status": "bulk_blocked",
+                "count": len(found),
+                "matches": [p.name for p in found[:15]],
+                "error": (
+                    f"refusing to delete {len(found)} items at once (cap is {MAX_DELETE}). "
+                    "Narrow the pattern or pass allow_bulk=true after confirming the exact count."
+                ),
+            }
         if not confirmed:
-            return self._gate(f"send {len(found)} item(s) from {folder.name} to the "
-                              f"Recycle Bin: {_names(found)}", can_confirm)
-        _recycle(found)
-        return {"ok": True, "recycled": len(found), "note": "undo from the Recycle Bin"}
+            return self._gate(
+                f"move {len(found)} item(s) from {folder.name} to Oziel Trash (undoable): "
+                f"{_names(found, n=8)}",
+                can_confirm,
+            )
+        batch_id, items = _move_to_trash(found)
+        return {
+            "ok": True,
+            "deleted": len(items),
+            "batch_id": batch_id,
+            "items": [it["name"] for it in items[:10]],
+            "note": "say 'undo delete' to restore these exact items",
+        }
+
+    def do_list_trash(self, limit: int = 10, **_):
+        """List recent undoable delete batches stored locally on this laptop."""
+        root = _trash_root()
+        batches = []
+        for entry in sorted(root.iterdir(), key=lambda p: p.name, reverse=True):
+            mp = entry / "manifest.json"
+            if not entry.is_dir() or not mp.exists():
+                continue
+            try:
+                data = json.loads(mp.read_text(encoding="utf-8"))
+                batches.append({
+                    "batch_id": data["batch_id"],
+                    "ts": data.get("ts"),
+                    "count": data.get("count", len(data.get("items", []))),
+                    "items": [it["name"] for it in data.get("items", [])[:8]],
+                })
+            except (OSError, json.JSONDecodeError, KeyError):
+                continue
+            if len(batches) >= max(1, min(30, int(limit))):
+                break
+        return {"ok": True, "batches": batches}
+
+    def do_undo_delete(self, batch_id: str = "", **_):
+        """Restore a deleted batch (default: most recent) back to original paths."""
+        root = _trash_root()
+        target_dir = None
+        if batch_id:
+            if "/" in batch_id or "\\" in batch_id or ".." in batch_id:
+                raise ValueError("invalid batch_id")
+            cand = root / batch_id
+            if not (cand / "manifest.json").exists():
+                return {"ok": False, "error": f"no trash batch {batch_id!r}"}
+            target_dir = cand
+        else:
+            for entry in sorted(root.iterdir(), key=lambda p: p.name, reverse=True):
+                if entry.is_dir() and (entry / "manifest.json").exists():
+                    target_dir = entry
+                    break
+        if target_dir is None:
+            return {"ok": False, "error": "Oziel trash is empty — nothing to undo"}
+
+        manifest = json.loads((target_dir / "manifest.json").read_text(encoding="utf-8"))
+        restored, skipped = [], []
+        for it in manifest.get("items", []):
+            src = target_dir / it["trashed"]
+            orig = Path(it["orig"])
+            if not src.exists():
+                skipped.append(f"{it['name']} (missing in trash)")
+                continue
+            _assert_inside_home(orig)
+            orig.parent.mkdir(parents=True, exist_ok=True)
+            dst = orig
+            if dst.exists():
+                dst = orig.with_name(f"{orig.stem}_restored{orig.suffix}")
+                idx = 2
+                while dst.exists():
+                    dst = orig.with_name(f"{orig.stem}_restored_{idx}{orig.suffix}")
+                    idx += 1
+            shutil.move(str(src), str(dst))
+            restored.append(str(dst))
+        shutil.rmtree(target_dir, ignore_errors=True)
+        return {
+            "ok": True,
+            "batch_id": manifest.get("batch_id"),
+            "restored": len(restored),
+            "paths": restored[:10],
+            "skipped": skipped,
+        }
 
 
 def _s(desc: str) -> dict:
@@ -929,11 +1477,67 @@ TOOLS = [
      "parameters": {"type": "OBJECT", "properties": {"into": _s("the open window to aim at: app name or part of its title, e.g. 'notepad', 'chrome', 'telegram'")},
                     "required": ["into"]}},
     {"name": "click",
-     "description": "Click a button, link, tab, menu item or checkbox by its name "
-                    "in a window. Buying, paying, deleting and similar need the go-phrase.",
+     "description": (
+         "Click a button, link, tab, menu item, or visual control by name in a "
+         "window. Uses UI Automation first, then automatically falls back to "
+         "vision grounding for canvas/Electron/custom apps. Buying, paying, "
+         "deleting and similar need the go-phrase."),
      "parameters": {"type": "OBJECT", "properties": {
-         "into": _s("the open window to aim at: app name or part of its title, e.g. 'notepad', 'chrome', 'telegram'"), "target": _s("the control's name as shown")},
+         "into": _s("the open window to aim at: app name or part of its title"),
+         "target": _s("the control's name or brief visual description"),
+         "button": {"type": "STRING", "enum": ["left", "right", "double"]},
+         "use_vision": {"type": "BOOLEAN", "description": "fallback to visual locating (default true)"}},
          "required": ["into", "target"]}},
+    {"name": "click_at",
+     "description": (
+         "Click exact screen coordinates (x, y) OR visually find and click any "
+         "on-screen target (icon, canvas button, image element) with Gemini Vision."),
+     "parameters": {"type": "OBJECT", "properties": {
+         "x": {"type": "INTEGER"}, "y": {"type": "INTEGER"},
+         "target": _s("visual description of what to click if x,y omitted"),
+         "into": _s("optional window name to focus & search within"),
+         "button": {"type": "STRING", "enum": ["left", "right", "double"]}}}},
+    {"name": "scroll",
+     "description": "Scroll mouse wheel up/down/left/right inside a window or screen.",
+     "parameters": {"type": "OBJECT", "properties": {
+         "direction": {"type": "STRING", "enum": ["up", "down", "left", "right"]},
+         "amount": {"type": "INTEGER", "description": "wheel ticks (default 5)"},
+         "into": _s("optional window name")},
+         "required": ["direction"]}},
+    {"name": "take_screenshot",
+     "description": (
+         "Capture a screenshot of the screen, monitor, or window. Can save to "
+         "Pictures/Oziel, copy to clipboard for instant Ctrl+V pasting into any "
+         "chat app, and/or send directly to the owner's connected phone."),
+     "parameters": {"type": "OBJECT", "properties": {
+         "into": _s("optional window name; omit for monitor"),
+         "monitor": _s("primary, all, or 1-based monitor index"),
+         "save": {"type": "BOOLEAN", "description": "save PNG to Pictures/Oziel (default true)"},
+         "copy": {"type": "BOOLEAN", "description": "copy image to clipboard for Ctrl+V (default false)"},
+         "send_to_phone": {"type": "BOOLEAN", "description": "stream screenshot to connected phone (default false)"},
+         "mode": {"type": "STRING", "enum": ["fast", "sharp"]}}}},
+    {"name": "run_chain",
+     "description": (
+         "Execute multiple actions as a DAG — independent steps run in parallel "
+         "at the same time, while dependent steps wait for depends_on. Stops "
+         "cleanly if a step fails or needs the go-phrase."),
+     "parameters": {"type": "OBJECT", "properties": {
+         "steps": {
+             "type": "ARRAY",
+             "description": "List of {id, tool, args, depends_on?, on_error?}",
+             "items": {
+                 "type": "OBJECT",
+                 "properties": {
+                     "id": _s("unique step id, e.g. s1"),
+                     "tool": _s("tool name to execute"),
+                     "args": {"type": "OBJECT"},
+                     "depends_on": {"type": "ARRAY", "items": {"type": "STRING"}},
+                     "on_error": {"type": "STRING", "enum": ["stop", "continue"]},
+                 },
+                 "required": ["id", "tool", "args"],
+             },
+         }},
+         "required": ["steps"]}},
     {"name": "clipboard", "description": "Read the clipboard's text, or put text on it.",
      "parameters": {"type": "OBJECT", "properties": {
          "action": {"type": "STRING", "enum": ["read", "write"]},
@@ -965,6 +1569,18 @@ TOOLS = [
     {"name": "system", "description": "Lock the laptop, or show the desktop.",
      "parameters": {"type": "OBJECT", "properties": {"action": {
          "type": "STRING", "enum": ["lock", "show_desktop"]}}, "required": ["action"]}},
+    {"name": "look",
+     "description": (
+         "Look at the screen or a specific window. Returns a text description "
+         "of what's visible — use sharp mode for small text/errors, or "
+         "mark_controls=true to number clickable buttons with Set-of-Mark."),
+     "parameters": {"type": "OBJECT", "properties": {
+         "question": _s("what to look for, e.g. 'what is on the screen', "
+                        "'read the chart', 'what colour is the button'"),
+         "into": _s("a window name to look at; omit for the whole screen"),
+         "mode": {"type": "STRING", "enum": ["fast", "sharp"]},
+         "monitor": _s("primary, all, or 1-based monitor index"),
+         "mark_controls": {"type": "BOOLEAN"}}}},
     {"name": "open_app",
      "description": "Open an installed app by name; waits for its window and "
                     "brings it to the front. verified=true means the window appeared.",
@@ -995,8 +1611,21 @@ TOOLS = [
          "where": WHERE, "pattern": PATTERN, "to": WHERE},
          "required": ["where", "pattern", "to"]}},
     {"name": "delete",
-     "description": "Send matching files to the Recycle Bin. Always needs the go-phrase.",
-     "parameters": {"type": "OBJECT", "properties": {"where": WHERE, "pattern": PATTERN},
-                    "required": ["where", "pattern"]}},
+     "description": (
+         "Move matching item(s) to Oziel Trash (100% undoable with undo_delete). "
+         "Always needs the go-phrase. Refuses bare wildcards ('*', '*.*') and "
+         "stops if a partial name matches multiple items so nothing is deleted by mistake."),
+     "parameters": {"type": "OBJECT", "properties": {
+         "where": WHERE,
+         "pattern": _s("exact filename (preferred) or narrow pattern"),
+         "allow_glob": {"type": "BOOLEAN", "description": "allow glob wildcard (default false)"},
+         "allow_bulk": {"type": "BOOLEAN", "description": "allow >10 items after confirming count (default false)"}},
+         "required": ["where", "pattern"]}},
+    {"name": "list_trash",
+     "description": "List recent deleted batches stored in Oziel Trash that can be undone.",
+     "parameters": {"type": "OBJECT", "properties": {"limit": {"type": "INTEGER"}}}},
+    {"name": "undo_delete",
+     "description": "Restore deleted files from Oziel Trash back to their original paths (default: most recent batch).",
+     "parameters": {"type": "OBJECT", "properties": {"batch_id": _s("optional batch id from list_trash")}}},
 ]
 NAMES = {t["name"] for t in TOOLS}

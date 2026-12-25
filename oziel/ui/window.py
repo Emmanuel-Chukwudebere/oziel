@@ -21,7 +21,7 @@ from pathlib import Path
 import webview
 import winsound
 
-from oziel import audio, config, guard, hands, voiceprint, wake
+from oziel import audio, config, guard, hands, memory, secrets, usage, voiceprint, wake
 from oziel.live import LiveSession
 from oziel.providers.gemini import GeminiProvider
 
@@ -186,12 +186,17 @@ class Api:
         self.hands = hands.Hands(on_notice=self._timer_rang)
         self._pending: dict | None = None     # a risky action awaiting the go-phrase
         self._pending_lock = threading.Lock()
+        self._cfg_lock = threading.RLock()
         self._tries = guard.Tries()           # wrong go-phrases -> lockout
         self._next_kickoff: str | None = None  # first words after a settings restart
         # the owner's speech this session, for refining the voiceprint
         self._speech = bytearray()
         self._adapts = 0
         self._voice_verified = False
+        self._meter = usage.Meter(self.cfg)
+        self._transcript = []           # [(who, text), ...] for memory
+        self._transcript_lock = threading.Lock()
+        self._tray = None               # pystray.Icon, set in run()
         # live events -> UI on a dedicated thread. evaluate_js is a blocking
         # round-trip into WebView2 (tens of ms); calling it from the live
         # session's asyncio loop stalled the mic uploader and dropped audio.
@@ -200,21 +205,23 @@ class Api:
 
     # ---- state ----
     def get_state(self) -> dict:
-        return {
-            "setup_complete": self.cfg["setup_complete"],
-            # setup gate: only a key saved through setup counts, so a wiped
-            # config always starts from the key step (.env shows as a card)
-            "has_key": bool(self.cfg.get("gemini_api_key")),
-            "user_name": self.cfg.get("user_name"),
-            "voice": self.cfg["voice"],
-            "verbosity": self.cfg["verbosity"],
-            "has_phrase": bool(self.cfg["confirm_phrase"]),
-            "echo_guard": bool(self.cfg.get("echo_guard")),
-            "muted": self._muted,
-            "wake_enrolled": wake.enrolled(),
-            # this session's mic uplink — for the usage sheet
-            "uplink_mb": round(self._live.sent_bytes / 1e6, 2) if self._live else 0.0,
-        }
+        with self._cfg_lock:
+            return {
+                "setup_complete": self.cfg["setup_complete"],
+                # setup gate: only a key saved through setup counts, so a wiped
+                # config always starts from the key step (.env shows as a card)
+                "has_key": secrets.has_secret("gemini_api_key"),
+                "user_name": self.cfg.get("user_name"),
+                "voice": self.cfg["voice"],
+                "verbosity": self.cfg["verbosity"],
+                "has_phrase": secrets.has_secret("confirm_phrase"),
+                "echo_guard": bool(self.cfg.get("echo_guard")),
+                "muted": self._muted,
+                "wake_enrolled": wake.enrolled(),
+                # this session's mic uplink — for the usage sheet
+                "uplink_mb": round(self._live.sent_bytes / 1e6, 2) if self._live else 0.0,
+                "usage": self._meter.summary(),
+            }
 
     # ---- key ----
     def save_key(self, key: str) -> dict:
@@ -225,31 +232,31 @@ class Api:
         ok, reason = provider.validate_key()
         if not ok:
             return {"ok": False, "error": f"Key check failed ({len(key)} chars received). {reason}"}
-        self.cfg["gemini_api_key"] = key
-        config.save(self.cfg)
+        secrets.set_secret("gemini_api_key", key)
         self.provider = provider
         return {"ok": True}
 
     def _env_value(self, name: str) -> str | None:
         """Dev convenience: a .env at the repo root (never shipped in builds)."""
-        env = Path(__file__).resolve().parents[2] / ".env"
-        if env.exists():
-            for line in env.read_text(encoding="utf-8").splitlines():
-                if line.startswith(name + "=") and line.split("=", 1)[1].strip():
-                    return line.split("=", 1)[1].strip()
-        return None
+        return secrets.env_value(name)
 
     def local_key_available(self) -> bool:
-        return self._env_value("GEMINI_API_KEY") is not None
+        return secrets.env_value("GEMINI_API_KEY") is not None
 
     def use_local_key(self) -> dict:
-        key = self._env_value("GEMINI_API_KEY")
+        key = secrets.env_value("GEMINI_API_KEY")
         if not key:
             return {"ok": False, "error": "No local key found."}
         return self.save_key(key)
 
     def _gemini_key(self) -> str | None:
-        return self.cfg.get("gemini_api_key") or self._env_value("GEMINI_API_KEY")
+        return secrets.get_gemini_key()
+
+    @staticmethod
+    def _cancel_timer(pending: dict | None) -> None:
+        timer = pending.get("timer") if pending else None
+        if timer is not None:
+            timer.cancel()
 
     # ---- the live session ----
     def _system_prompt(self) -> tuple[str, list | None, str | None]:
@@ -278,8 +285,16 @@ class Api:
                 "only what's verified ('Typed it — it's in Notepad.'). If "
                 "verified is false or ok is false, say plainly what didn't "
                 "happen; never claim success you can't see. Summarise results; "
-                "never read long output aloud. You can't see the screen as an "
-                "image — you read its buttons, fields and text. "
+                "never read long output aloud. You can see the screen: call "
+                "look (mode='sharp' for small text/errors, mark_controls=true to "
+                "number buttons). If click can't find a control by name, it "
+                "automatically falls back to vision grounding — or use click_at "
+                "for canvas/icon targets and scroll to scroll any window. To "
+                "capture or send a screenshot, call take_screenshot (save, copy "
+                "to clipboard for Ctrl+V, or send_to_phone=true). "
+                "Independent tool calls run in parallel automatically; for "
+                "ordered workflows with dependencies, use run_chain with "
+                "depends_on so ready steps run simultaneously and failures stop cleanly. "
                 "Go-phrase: when a tool returns needs_go_phrase, say in a few "
                 "words what you're about to do and ask the owner for their "
                 "go-phrase. You don't know it and must never say, guess or "
@@ -292,14 +307,20 @@ class Api:
                 "they set a go-phrase. "
                 "When they tell you to mute, sleep or stop listening, call "
                 "sleep. You wake when they say your name. If you mishear your "
-                "name often, offer to relearn it with learn_wake_word."
+                "name often, offer to relearn it with learn_wake_word.\n"
+                "Multi-step: you can call several tools in one turn to "
+                "get a job done — open an app, then type into it, then "
+                "click send. Plan ahead and chain them."
             )
+            mem = memory.prompt_block()
+            if mem:
+                system = system + "\n" + mem
             return system, AWAKE_TOOLS, None
         voices = "; ".join(f"{v} ({d})" for v, d in VOICES.items())
         done = []
         if name:
             done.append(f"name already saved: {name}")
-        if self.cfg["confirm_phrase"]:
+        if secrets.has_secret("confirm_phrase"):
             done.append("go-phrase already saved")
         if wake.enrolled():
             done.append("wake word already learned")
@@ -355,7 +376,9 @@ class Api:
                        "two or three words, like 'Yes?' or 'I'm here.'")
         elif self._next_kickoff:
             kickoff, self._next_kickoff = self._next_kickoff, None
-        self._pending = None  # a new session never inherits a half-asked action
+        with self._pending_lock:
+            self._cancel_timer(self._pending)
+            self._pending = None  # a new session never inherits a half-asked action
         # only a session opened by a voice-checked wake learns from the mic
         self._voice_verified = reason == "wake" and voiceprint.PRINT.exists()
         self._speech.clear()
@@ -374,6 +397,12 @@ class Api:
         )
         self._live.start()
         return {"ok": True}
+
+    def _sync_meter(self):
+        """Pull byte counts from the live session into the meter."""
+        if self._live:
+            self._meter.session_up = self._live.sent_bytes
+            self._meter.session_down = self._live.recv_bytes
 
     def stop_live(self) -> dict:
         self._wake.stop()
@@ -423,6 +452,13 @@ class Api:
             self._check_phrase(evt)
         if evt.get("type") == "turn" and self._voice_verified:
             self._learn_voice()
+        # transcript for memory
+        if evt.get("type") == "you" and evt.get("text"):
+            with self._transcript_lock:
+                self._transcript.append(("you", evt["text"]))
+        elif evt.get("type") == "oziel" and evt.get("text"):
+            with self._transcript_lock:
+                self._transcript.append(("oziel", evt["text"]))
         if (evt.get("type") == "you" and self._live
                 and SLEEP_WORDS.search(evt.get("text", ""))):
             self._live.sleep_after_turn()  # after Oziel's reply, however short
@@ -433,14 +469,17 @@ class Api:
             def _handoff(live=self._live):
                 if live:
                     live.join(3.0)
+                self._save_memory()
+                self._sync_meter()
+                self._meter.flush()
                 self._wake.start()
             threading.Thread(target=_handoff, daemon=True).start()
         self._push_live(evt)
 
     # ---- the hands and the go-phrase ----
     def _hand(self, name: str, args: dict) -> dict:
-        phrase = self.cfg.get("confirm_phrase")
-        res = self.hands.call(name, args, can_confirm=bool(phrase))
+        has_phrase = secrets.has_secret("confirm_phrase")
+        res = self.hands.call(name, args, can_confirm=has_phrase)
         if res.get("status") == "needs_go_phrase" and (wait := self._tries.locked_for()):
             return self._locked_out(wait)
         if res.get("status") == "needs_go_phrase":
@@ -448,14 +487,17 @@ class Api:
                 same = (self._pending and self._pending["name"] == name
                         and self._pending["args"] == args)
                 if not same:
+                    self._cancel_timer(self._pending)
                     token = object()
+                    timer = threading.Timer(PHRASE_WAIT, self._phrase_timeout,
+                                            args=(token,))
                     self._pending = {"name": name, "args": args, "token": token,
+                                     "timer": timer,
                                      "summary": res["summary"],
                                      "run": lambda: self.hands.call(
                                          name, args, confirmed=True, can_confirm=True),
                                      "armed": False, "heard": False}
-                    threading.Timer(PHRASE_WAIT, self._phrase_timeout,
-                                    args=(token,)).start()
+                    timer.start()
             self._push_live({"type": "notice", "text": "say your go-phrase"})
             res["next"] = ("Say what you're about to do in a few words and ask "
                            "for the go-phrase. Then wait for the [Oziel] message.")
@@ -471,24 +513,26 @@ class Api:
     def _change_phrase(self, new: str) -> dict:
         """A new go-phrase needs the current one said first — like changing
         a password."""
-        current = self.cfg.get("confirm_phrase")
+        current = secrets.get_secret("confirm_phrase")
         if why := guard.phrase_problem(new, current):
             return {"ok": False, "error": why}
         if current and (wait := self._tries.locked_for()):
             return self._locked_out(wait)
 
         def run():
-            self.cfg["confirm_phrase"] = new
-            config.save(self.cfg)
+            secrets.set_secret("confirm_phrase", new)
             return {"ok": True, "note": "new go-phrase saved"}
-        if not self.cfg.get("confirm_phrase"):
+        if not current:
             return run()
         token = object()
+        timer = threading.Timer(PHRASE_WAIT, self._phrase_timeout, args=(token,))
         with self._pending_lock:
+            self._cancel_timer(self._pending)
             self._pending = {"name": "change_go_phrase", "args": {}, "token": token,
+                             "timer": timer,
                              "summary": "change the go-phrase", "run": run,
                              "armed": False, "heard": False}
-        threading.Timer(PHRASE_WAIT, self._phrase_timeout, args=(token,)).start()
+        timer.start()
         self._push_live({"type": "notice", "text": "say your current go-phrase"})
         return {"ok": False, "status": "needs_go_phrase",
                 "summary": "change the go-phrase",
@@ -505,7 +549,8 @@ class Api:
             if not p:
                 return
             if kind == "you":
-                if phrase_heard(evt.get("text", ""), self.cfg.get("confirm_phrase") or ""):
+                if phrase_heard(evt.get("text", ""), secrets.get_secret("confirm_phrase") or ""):
+                    self._cancel_timer(p)
                     self._pending = None
                     verdict = "yes"
                 elif p["armed"]:
@@ -519,9 +564,11 @@ class Api:
                     return
                 if not p["heard"]:
                     return
+                self._cancel_timer(p)
                 self._pending = None
                 verdict = "no"
             elif kind == "sleep":
+                self._cancel_timer(p)
                 self._pending = None
                 return
             else:
@@ -561,6 +608,21 @@ class Api:
             self._live.send_text(f"[Oziel] No go-phrase came, so {p['summary']} "
                                  "is cancelled. Tell the owner in a few words.")
 
+    def _save_memory(self):
+        """Compress the conversation and save it for next time."""
+        with self._transcript_lock:
+            if not self._transcript:
+                return
+            text = "\n".join(f"{who}: {t}" for who, t in self._transcript[-40:])
+            self._transcript.clear()
+        key = self._gemini_key()
+        if not key:
+            return
+        summary = memory.summarise_transcript(text, key)
+        if summary:
+            memory.add(summary)
+            print(f"[memory] saved: {summary[:80]}…")
+
     def _timer_rang(self, label: str) -> None:
         self._push_live({"type": "notice", "text": f"⏰ {label}"})
         if self._live and self._live.running:
@@ -568,7 +630,7 @@ class Api:
                                  "Tell the owner.")
 
     def _on_wake_heard(self) -> None:
-        self._to_front()
+        self._show_window()
         self._push_live({"type": "wake"})
 
     def _to_front(self) -> None:
@@ -622,10 +684,18 @@ class Api:
     def shutdown(self, *_):
         """Window closed: end the session and wait for its thread, so the
         interpreter never exits with PortAudio callbacks still live."""
+        with self._pending_lock:
+            self._cancel_timer(self._pending)
+            self._pending = None
         if self._live:
             self._live.stop()
             self._live.join(3.0)
+        self._save_memory()
+        self._sync_meter()
+        self._meter.flush()
         self._wake.stop()
+        if self._tray:
+            self._tray.stop()
         self._ui_q.put(None)
 
     def set_muted(self, muted: bool) -> dict:
@@ -660,8 +730,9 @@ class Api:
             mode = args.get("mode")
             if mode not in ("earbuds", "speakers"):
                 return {"ok": False, "error": f"unknown mode {mode!r}"}
-            self.cfg["echo_guard"] = mode == "speakers"
-            config.save(self.cfg)
+            with self._cfg_lock:
+                self.cfg["echo_guard"] = mode == "speakers"
+                config.save(self.cfg)
             self._next_kickoff = f"You're now in {mode} mode. Say 'Done.'"
             self._restart_live_soon()
             return {"ok": True, "note": "reconnecting in the new mode"}
@@ -676,20 +747,23 @@ class Api:
             if not owner or owner.lower().strip(".!") == "oziel":
                 return {"ok": False, "error": "That is your own name. Ask the "
                         "owner what to call them and confirm before saving."}
-            self.cfg["user_name"] = owner
-            config.save(self.cfg)
+            with self._cfg_lock:
+                self.cfg["user_name"] = owner
+                config.save(self.cfg)
             self._push_live({"type": "setup", "step": "name"})
-            return {"ok": True, "saved": self.cfg["user_name"]}
+            return {"ok": True, "saved": owner}
         if name == "set_voice":
             voice = args.get("voice")
             if voice not in VOICES:
                 return {"ok": False, "error": f"unknown voice {voice!r}"}
-            switching = voice != self.cfg["voice"]
-            self.cfg["voice"] = voice
-            config.save(self.cfg)
+            with self._cfg_lock:
+                switching = voice != self.cfg["voice"]
+                self.cfg["voice"] = voice
+                config.save(self.cfg)
+                complete = self.cfg["setup_complete"]
             self._push_live({"type": "setup", "step": "voice"})
             if switching:
-                if self.cfg["setup_complete"]:
+                if complete:
                     self._next_kickoff = (f"You just switched to the {voice} voice. "
                                           "Say a few words in it and ask if it's a keeper.")
                 self._restart_live_soon()
@@ -700,16 +774,16 @@ class Api:
             phrase = str(args.get("phrase", "")).strip()
             if why := guard.phrase_problem(phrase):
                 return {"ok": False, "error": why}
-            if self.cfg.get("confirm_phrase"):
+            if secrets.has_secret("confirm_phrase"):
                 return {"ok": False, "error": "a go-phrase is already saved — "
                         "changing it needs change_go_phrase"}
-            self.cfg["confirm_phrase"] = phrase
-            config.save(self.cfg)
+            secrets.set_secret("confirm_phrase", phrase)
             self._push_live({"type": "setup", "step": "phrase"})
             return {"ok": True}
         if name == "finish_setup":
-            self.cfg["setup_complete"] = True
-            config.save(self.cfg)
+            with self._cfg_lock:
+                self.cfg["setup_complete"] = True
+                config.save(self.cfg)
             self._push_live({"type": "setup", "step": "done"})
             # this session still carries the setup prompt; after the closing
             # words, sleep — the owner's "Oziel" opens a fresh, post-setup one
@@ -757,21 +831,24 @@ class Api:
     # ---- settings ----
     def choose_voice(self, slug: str) -> dict:
         if slug in VOICES:
-            self.cfg["voice"] = slug
-            config.save(self.cfg)
+            with self._cfg_lock:
+                self.cfg["voice"] = slug
+                config.save(self.cfg)
             if self._live and self._live.running:
                 self._restart_live_soon()
         return {"ok": True}
 
     def set_verbosity(self, level: str) -> dict:
         if level in ("brief", "chatty"):
-            self.cfg["verbosity"] = level
-            config.save(self.cfg)
+            with self._cfg_lock:
+                self.cfg["verbosity"] = level
+                config.save(self.cfg)
         return {"ok": True}
 
     def set_echo_guard(self, on: bool) -> dict:
-        self.cfg["echo_guard"] = bool(on)
-        config.save(self.cfg)
+        with self._cfg_lock:
+            self.cfg["echo_guard"] = bool(on)
+            config.save(self.cfg)
         if self._live and self._live.running:
             self._restart_live_soon()
         return {"ok": True}
@@ -780,7 +857,7 @@ class Api:
         """Windows Hello before anything that would wipe the go-phrase —
         otherwise anyone at the keyboard could clear it and set their own.
         None = go ahead; otherwise the refusal for the UI."""
-        if not self.cfg.get("confirm_phrase"):
+        if not secrets.has_secret("confirm_phrase"):
             return None
         ok = guard.windows_hello(reason)
         if ok:
@@ -797,21 +874,49 @@ class Api:
         new, again = " ".join((new or "").split()), " ".join((again or "").split())
         if new.lower() != again.lower():
             return {"ok": False, "error": "those two don't match — type it again"}
-        if why := guard.phrase_problem(new, self.cfg.get("confirm_phrase")):
+        current = secrets.get_secret("confirm_phrase")
+        if why := guard.phrase_problem(new, current):
             return {"ok": False, "error": why}
         ok = guard.windows_hello("Oziel: confirm it's you to set your go-phrase")
         if ok is False:
             return {"ok": False, "error": "not verified — go-phrase unchanged"}
-        if ok is None and self.cfg.get("confirm_phrase"):
+        if ok is None and current:
             return {"ok": False, "error": "Windows Hello isn't set up — add a PIN in "
                     "Settings > Accounts > Sign-in options, or say "
                     "“change my go-phrase” and give the current one"}
-        self.cfg["confirm_phrase"] = new
-        config.save(self.cfg)
+        secrets.set_secret("confirm_phrase", new)
         self._tries.right()
         with self._pending_lock:
+            self._cancel_timer(self._pending)
             self._pending = None
         return {"ok": True}
+
+    def minimize_to_tray(self) -> dict:
+        """JS calls this on sleep — hide the window, tray icon stays."""
+        self._hide_window()
+        return {"ok": True}
+
+    def get_usage(self) -> dict:
+        self._sync_meter()
+        return self._meter.summary()
+
+    def _show_window(self):
+        """Bring the window forward (wake or tray click)."""
+        if self._window:
+            try:
+                self._window.show()
+                self._window.restore()
+            except Exception:
+                pass
+        self._to_front()
+
+    def _hide_window(self):
+        """Minimize to tray on sleep."""
+        if self._window:
+            try:
+                self._window.hide()
+            except Exception:
+                pass
 
     def reset_setup(self) -> dict:
         """Wipe everything and start over — powers the Reset button in settings.
@@ -821,8 +926,10 @@ class Api:
         if self._live:
             self._live.stop()
         self._wake.stop()
-        self.cfg = dict(config.DEFAULTS)
-        config.save(self.cfg)
+        with self._cfg_lock:
+            self.cfg = dict(config.DEFAULTS)
+            config.save(self.cfg)
+        secrets.clear_all()
         wake.TEMPLATES.unlink(missing_ok=True)
         self.provider = None
         return {"ok": True}
@@ -843,6 +950,35 @@ def _fit_client(window):
         window.resize(800 + (800 - w), 600 + (600 - h))
 
 
+def _make_tray_icon(api):
+    """System tray icon — Oziel lives here when asleep."""
+    try:
+        import pystray
+        from PIL import Image as PILImage
+    except ImportError:
+        return None
+    # 32×32 amber dot on dark background
+    img = PILImage.new("RGB", (32, 32), "#101010")
+    for x in range(10, 22):
+        for y in range(10, 22):
+            if (x - 16) ** 2 + (y - 16) ** 2 <= 36:
+                img.putpixel((x, y), (212, 162, 78))
+
+    def on_show(icon, item):
+        api._show_window()
+
+    def on_quit(icon, item):
+        icon.stop()
+        if api._window:
+            api._window.destroy()
+
+    menu = pystray.Menu(
+        pystray.MenuItem("Show Oziel", on_show, default=True),
+        pystray.MenuItem("Quit", on_quit),
+    )
+    return pystray.Icon("Oziel", img, "Oziel", menu)
+
+
 def run():
     api = Api()
     api._window = webview.create_window(
@@ -856,6 +992,13 @@ def run():
     )
     api._window.events.loaded += lambda: _fit_client(api._window)
     api._window.events.closed += api.shutdown
+
+    # tray icon: runs in its own thread, survives window hide/show
+    tray = _make_tray_icon(api)
+    if tray:
+        api._tray = tray
+        threading.Thread(target=tray.run, daemon=True).start()
+
     api._ui_pump.start()
     webview.start()
     api.shutdown()  # belt and braces if the closed event never fired
