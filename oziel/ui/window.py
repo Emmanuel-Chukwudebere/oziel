@@ -232,6 +232,7 @@ class Api:
                 "verbosity": self.cfg["verbosity"],
                 "has_phrase": secrets.has_secret("confirm_phrase"),
                 "echo_guard": bool(self.cfg.get("echo_guard")),
+                "auto_backup": bool(self.cfg.get("auto_backup", False)),
                 "muted": self._muted,
                 "wake_enrolled": wake.enrolled(),
                 # this session's mic uplink — for the usage sheet
@@ -289,7 +290,11 @@ class Api:
             return {"ok": False, "error": str(e)[:160]}
 
     def _auto_backup_async(self) -> None:
-        """Silently upload an encrypted history/memory snapshot after sessions."""
+        """Silently upload an encrypted history/memory snapshot after sessions if opted in."""
+        with self._cfg_lock:
+            enabled = bool(self.cfg.get("auto_backup", False))
+        if not enabled:
+            return
         def _job():
             res = self.backup_now()
             if res.get("ok"):
@@ -940,6 +945,12 @@ class Api:
         if self._live and self._live.running:
             self._restart_live_soon()
         return {"ok": True}
+
+    def set_auto_backup(self, on: bool) -> dict:
+        with self._cfg_lock:
+            self.cfg["auto_backup"] = bool(on)
+            config.save(self.cfg)
+        return {"ok": True, "auto_backup": bool(on)}
 
     def _prove_owner(self, reason: str) -> dict | None:
         """Windows Hello before anything that would wipe the go-phrase —

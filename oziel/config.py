@@ -20,6 +20,7 @@ DEFAULTS = {
     "verbosity": "brief",     # brief | chatty
     "echo_guard": False,      # True = mute mic while Oziel talks (laptop speakers);
                               # False = full duplex with barge-in (earbuds)
+    "auto_backup": False,     # True = silently back up encrypted history after sessions
     "setup_complete": False,
     "usage_month": None,      # e.g. "2026-08"
     "usage_usd": 0.0,

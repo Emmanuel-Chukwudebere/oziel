@@ -3,7 +3,21 @@ from unittest.mock import patch
 
 from PIL import Image
 
-from oziel import daemon, eyes, hands, memory, pairing
+from oziel import config, daemon, eyes, hands, memory, pairing
+
+
+def test_auto_backup_defaults_off_and_skips_when_disabled():
+    import threading
+    from oziel.ui import window
+
+    assert config.DEFAULTS["auto_backup"] is False
+    dummy = object.__new__(window.Api)
+    dummy._cfg_lock = threading.RLock()
+    dummy.cfg = {"auto_backup": False}
+    called = []
+    dummy.backup_now = lambda: (called.append(True) or {"ok": True, "size": 10})
+    dummy._auto_backup_async()
+    assert called == []
 
 
 def test_memory_learns_user_and_device_facts_deduped(tmp_path: Path):

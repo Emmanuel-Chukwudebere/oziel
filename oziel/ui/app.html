@@ -216,6 +216,7 @@
     <div class="row"><span class="rlabel">Voice</span><div class="opts" id="setVoice"></div></div>
     <div class="row"><span class="rlabel">Replies</span><div class="opts" id="setVerbosity"></div></div>
     <div class="row"><span class="rlabel">Live audio</span><div class="opts" id="setEcho"></div></div>
+    <div class="row"><span class="rlabel">Auto-backup</span><div class="opts" id="setAutoBackup"></div></div>
     <div class="row"><span class="rlabel">Go-phrase</span>
       <div class="opts">
         <input class="pin" id="phraseNew" type="password" spellcheck="false" placeholder="new go-phrase">
@@ -655,6 +656,13 @@ async function openSettings() {
     ["Speakers", "I pause my ears while talking", true]]) {
     opt(ec, label, sub, !!s.echo_guard === guard,
         async () => { await api().set_echo_guard(guard); openSettings(); });
+  }
+  const ab = $("setAutoBackup"); ab.innerHTML = "";
+  for (const [label, sub, on] of [
+    ["Off", "manual backup only", false],
+    ["Auto", "back up after each session", true]]) {
+    opt(ab, label, sub, !!s.auto_backup === on,
+        async () => { await api().set_auto_backup(on); openSettings(); });
   }
   if (s.usage) updateUsage(s.usage);
   renderRemote(s.remote);
