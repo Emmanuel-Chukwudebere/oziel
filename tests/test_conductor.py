@@ -54,3 +54,36 @@ def test_conductor_human_input_wins_arbitration():
 
     assert snap is not None
     assert any("got:ship it" in ln for ln in snap["tail"])
+
+
+def test_conductor_discovers_and_reads_external_terminal_windows():
+    from unittest.mock import patch
+    from PIL import Image
+    from oziel import eyes, secrets
+
+    c = conductor.SessionConductor()
+    fake_ext = [{
+        "session_id": "win_12345",
+        "command": "Windows Terminal - AGY",
+        "cwd": "",
+        "status": "running",
+        "human_control": True,
+        "external": True,
+        "hwnd": 12345,
+        "pid": 999,
+        "exit_code": None,
+        "elapsed_s": 0.0,
+        "tail": ["External window (PID 999)"],
+    }]
+    with patch.object(c, "discover_external_sessions", return_value=fake_ext):
+        listed = c.list_sessions()
+        assert any(s["session_id"] == "win_12345" for s in listed)
+
+    fake_img = Image.new("RGB", (320, 200), (12, 12, 12))
+    with patch.object(secrets, "get_gemini_key", return_value="fake-key"), \
+         patch.object(eyes, "capture_image", return_value=(fake_img, (0, 0, 320, 200))), \
+         patch.object(eyes, "describe", return_value="Running pytest\n135 passed"):
+        read = c.read_output("win_12345", tail=10)
+    assert read["ok"] is True
+    assert read["source"] == "vision"
+    assert "135 passed" in "\n".join(read["tail"])

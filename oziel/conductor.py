@@ -200,12 +200,88 @@ class SessionConductor:
         self._emit({"type": "session.status", "session_id": session_id, "status": "stopped"})
         return {"ok": True, "session_id": session_id, "status": "stopped"}
 
-    def list_sessions(self, tail: int = 8) -> list[dict]:
+    def discover_external_sessions(self) -> list[dict]:
+        """Discover already-open terminal & coding-agent windows on Windows."""
+        found: list[dict] = []
+        try:
+            import win32gui
+            import win32process
+        except Exception:
+            return found
+
+        proc_re = re.compile(
+            r"\b(windowsterminal|powershell|pwsh|cmd|conhost|bash|wsl|agy|claude|codex|cursor|code|windsurf)\b",
+            re.I,
+        )
+        title_re = re.compile(
+            r"(windows terminal|powershell|command prompt|cmd\.exe|claude|codex|agy|antigravity|terminal|wsl|bash|npm |pytest|python|node )",
+            re.I,
+        )
+
+        def _enum(hwnd, _):
+            try:
+                if not win32gui.IsWindowVisible(hwnd):
+                    return True
+                title = (win32gui.GetWindowText(hwnd) or "").strip()
+                if not title:
+                    return True
+                cls = (win32gui.GetClassName(hwnd) or "").strip()
+                _tid, pid = win32process.GetWindowThreadProcessId(hwnd)
+                if title_re.search(title) or proc_re.search(cls) or cls in ("CASCADIA_HOSTING_WINDOW_CLASS", "ConsoleWindowClass"):
+                    found.append({
+                        "session_id": f"win_{hwnd}",
+                        "command": title[:120],
+                        "cwd": "",
+                        "status": "running",
+                        "human_control": True,
+                        "external": True,
+                        "hwnd": hwnd,
+                        "pid": pid,
+                        "exit_code": None,
+                        "elapsed_s": 0.0,
+                        "tail": [f"External window (PID {pid}) — tap Peek Screen or ask Oziel to read it."],
+                    })
+            except Exception:
+                pass
+            return True
+
+        try:
+            win32gui.EnumWindows(_enum, None)
+        except Exception:
+            return []
+        return found
+
+    def list_sessions(self, tail: int = 8, include_external: bool = True) -> list[dict]:
         with self._lock:
             items = list(self._sessions.values())
-        return [s.snapshot(tail=tail) for s in items]
+        out = [s.snapshot(tail=tail) for s in items]
+        if include_external:
+            out.extend(self.discover_external_sessions())
+        return out
 
     def read_output(self, session_id: str, tail: int = 30) -> dict:
+        if str(session_id).startswith("win_"):
+            try:
+                hwnd = int(str(session_id)[4:])
+                from oziel import eyes, secrets
+                key = secrets.get_gemini_key()
+                img, _rect = eyes.capture_image(hwnd=hwnd)
+                if key:
+                    desc = eyes.describe(
+                        eyes._compress(img, mode="sharp"),
+                        "Summarize what this terminal or coding agent is currently doing, including recent commands, errors, or prompts waiting for input.",
+                        key,
+                    )
+                    return {
+                        "ok": True,
+                        "session_id": session_id,
+                        "external": True,
+                        "source": "vision",
+                        "tail": desc.splitlines()[:tail],
+                    }
+                return {"ok": False, "error": "no Gemini key to read terminal screenshot"}
+            except Exception as e:
+                return {"ok": False, "error": str(e)}
         snap = self.get_session(session_id, tail=tail)
         if snap is None:
             return {"ok": False, "error": f"unknown session {session_id!r}"}
