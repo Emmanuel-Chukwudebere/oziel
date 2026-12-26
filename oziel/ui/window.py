@@ -197,6 +197,7 @@ class Api:
         self.hub.set_handlers(
             on_abort=self._abort_tools,
             on_lock_pc=lambda: self.hands.do_system("lock"),
+            on_approval=self._on_remote_approval,
         )
         self.hub.subscribe_pcm_up(self._on_remote_pcm)
         self.relay = relay_client.RelayBridge(self.hub)
@@ -250,6 +251,34 @@ class Api:
     def _on_remote_pcm(self, pcm_bytes: bytes) -> None:
         if self._live and self._live.running:
             self._live.feed_pcm(pcm_bytes)
+
+    def _on_remote_approval(self, req_id: str, approved: bool) -> dict:
+        with self._pending_lock:
+            pending = self._pending
+            if not pending:
+                return {"ok": False, "error": "no pending action"}
+            pid = pending.get("id")
+            if req_id and req_id != "latest" and pid and req_id != pid:
+                return {"ok": False, "error": "approval request no longer active"}
+            self._cancel_timer(pending)
+            self._pending = None
+        summary = pending.get("summary") or pending.get("name") or "action"
+        if not approved:
+            self.hub.publish({"type": "notice", "text": f"Cancelled: {summary}"})
+            if self._live:
+                self._live.send_text(f"[Oziel] The owner cancelled: {summary}")
+            return {"ok": True, "approved": False}
+        def _exec():
+            try:
+                res = pending["run"]()
+                ok = bool(res.get("ok"))
+                self.hub.publish({"type": "notice", "text": f"Done: {summary}" if ok else f"Failed: {summary}"})
+                if self._live:
+                    self._live.send_text(f"[Oziel] Approved from phone. Result: {json.dumps(res)[:600]}")
+            except Exception as e:
+                self.hub.publish({"type": "notice", "text": f"Failed: {e}"})
+        threading.Thread(target=_exec, daemon=True).start()
+        return {"ok": True, "approved": True}
 
     def _abort_tools(self) -> None:
         if self._live:
@@ -572,6 +601,18 @@ class Api:
                 self._wake.start()
             threading.Thread(target=_handoff, daemon=True).start()
         self._push_live(evt)
+        etype = evt.get("type")
+        if etype in ("you", "oziel", "state", "turn", "interrupted", "notice"):
+            self.hub.publish(evt)
+        elif etype == "tool_start":
+            self.hub.publish({"type": "tool.start", "id": evt.get("id"), "name": evt.get("name")})
+        elif etype == "tool_done":
+            self.hub.publish({
+                "type": "tool.done",
+                "id": evt.get("id"),
+                "name": evt.get("name"),
+                "ok": bool(evt.get("ok", True)),
+            })
 
     # ---- the hands and the go-phrase ----
     def _hand(self, name: str, args: dict) -> dict:
@@ -586,15 +627,21 @@ class Api:
                 if not same:
                     self._cancel_timer(self._pending)
                     token = object()
+                    req_id = f"appr-{int(time.time() * 1000)}"
                     timer = threading.Timer(PHRASE_WAIT, self._phrase_timeout,
                                             args=(token,))
-                    self._pending = {"name": name, "args": args, "token": token,
+                    self._pending = {"id": req_id, "name": name, "args": args, "token": token,
                                      "timer": timer,
                                      "summary": res["summary"],
                                      "run": lambda: self.hands.call(
                                          name, args, confirmed=True, can_confirm=True),
                                      "armed": False, "heard": False}
                     timer.start()
+                    self.hub.publish({
+                        "type": "approval.request",
+                        "id": req_id,
+                        "summary": res["summary"],
+                    })
             self._push_live({"type": "notice", "text": "say your go-phrase"})
             res["next"] = ("Say what you're about to do in a few words and ask "
                            "for the go-phrase. Then wait for the [Oziel] message.")
