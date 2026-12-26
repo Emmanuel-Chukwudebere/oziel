@@ -137,26 +137,19 @@
   const passkeyBtn = document.getElementById("passkeyBtn");
   const statusEl = document.getElementById("status");
 
+  const formEl = document.querySelector(".form");
   const frag = parsePairingFragment(location.hash);
-  if (frag) {
-    if (frag.relay) relayUrlEl.value = frag.relay;
-    statusEl.textContent = `QR detected for laptop ${frag.hfp}. Enter the 8-character code shown on screen.`;
-    statusEl.className = "msg ok";
-  } else {
-    relayUrlEl.value = "wss://oziel-relay.oziel-relay.workers.dev";
-  }
 
-  pairBtn.addEventListener("click", async () => {
-    const code = shortCodeEl.value.trim().toUpperCase();
+  async function runHandshake(code) {
     const name = deviceNameEl.value.trim() || "Phone Browser";
-    const relay = relayUrlEl.value.trim();
+    const relay = (relayUrlEl.value.trim() || "wss://oziel-relay.oziel-relay.workers.dev");
     if (code.replace(/-/g, "").length !== 8) {
       statusEl.textContent = "Enter the 8-character pairing code from your laptop.";
       statusEl.className = "msg bad";
       return;
     }
     pairBtn.disabled = true;
-    statusEl.textContent = "Creating a private key for this phone…";
+    statusEl.textContent = "Securing a private connection to your laptop…";
     statusEl.className = "msg";
     try {
       const kp = await generateX25519Keypair();
@@ -166,6 +159,7 @@
         );
         sasCodeEl.textContent = sas;
         sasBox.classList.add("show");
+        if (formEl && frag.code) formEl.style.display = "none";
         savePairing({
           v: 1,
           host_id: frag.hfp,
@@ -178,51 +172,45 @@
           sas,
           paired_at: new Date().toISOString(),
         });
-        statusEl.textContent = "Sending handshake to your laptop…";
+        statusEl.textContent = "Match the code above on your laptop and click Approve…";
         statusEl.className = "msg";
 
-        // Send pair.initiate over the relay so the laptop shows Approve immediately
-        try {
-          const wsUrl = `${relay.replace(/\/$/, "")}/v1/ws/${frag.hfp}?role=client`;
-          const ws = new WebSocket(wsUrl);
-          ws.onopen = () => {
-            ws.send(JSON.stringify({
-              type: "pair.initiate",
-              pairing_id: frag.pid,
-              short_code: code,
-              client_pub: kp.publicKeyB64,
-              device_name: name,
-            }));
-          };
-          ws.onmessage = (ev) => {
-            try {
-              const m = JSON.parse(ev.data);
-              if (m.type === "pair.initiated") {
-                if (m.ok) {
-                  statusEl.textContent = "Match the code above on your laptop and click Approve.";
-                  statusEl.className = "msg ok";
-                } else {
-                  statusEl.textContent = m.error || "Pairing rejected by laptop.";
-                  statusEl.className = "msg bad";
-                }
-              } else if (m.type === "pair.approved" && m.pairing_id === frag.pid) {
-                statusEl.textContent = "Paired! Opening Oziel Remote…";
+        const wsUrl = `${relay.replace(/\/$/, "")}/v1/ws/${frag.hfp}?role=client`;
+        const ws = new WebSocket(wsUrl);
+        ws.onopen = () => {
+          ws.send(JSON.stringify({
+            type: "pair.initiate",
+            pairing_id: frag.pid,
+            short_code: code,
+            client_pub: kp.publicKeyB64,
+            device_name: name,
+          }));
+        };
+        ws.onmessage = (ev) => {
+          try {
+            const m = JSON.parse(ev.data);
+            if (m.type === "pair.initiated") {
+              if (m.ok) {
+                statusEl.textContent = "Match the code above on your laptop and click Approve.";
                 statusEl.className = "msg ok";
-                ws.close();
-                setTimeout(() => { location.href = "/remote/"; }, 600);
+              } else {
+                statusEl.textContent = m.error || "QR code expired — generate a new one on your laptop.";
+                statusEl.className = "msg bad";
               }
-            } catch {}
-          };
-          ws.onerror = () => {
-            statusEl.textContent = "Could not reach relay. Confirm the code on your laptop and try again.";
-            statusEl.className = "msg bad";
-          };
-        } catch {
-          statusEl.textContent = "Confirm the matching code on your laptop and click Approve.";
-          statusEl.className = "msg ok";
-        }
+            } else if (m.type === "pair.approved" && m.pairing_id === frag.pid) {
+              statusEl.textContent = "Paired! Opening Oziel Remote…";
+              statusEl.className = "msg ok";
+              ws.close();
+              setTimeout(() => { location.href = "/remote/"; }, 450);
+            }
+          } catch {}
+        };
+        ws.onerror = () => {
+          statusEl.textContent = "Could not reach relay. Please scan a fresh QR code.";
+          statusEl.className = "msg bad";
+        };
       } else {
-        statusEl.textContent = "Missing laptop link! On your laptop, go to Settings → Phone Remote → Pair phone, tap 'Copy Pairing Link', and open that full link here.";
+        statusEl.textContent = "Scan the QR code shown on your laptop in Settings → Phone Remote → Pair phone.";
         statusEl.className = "msg bad";
       }
     } catch (err) {
@@ -231,6 +219,26 @@
     } finally {
       pairBtn.disabled = false;
     }
+  }
+
+  if (frag) {
+    if (frag.relay) relayUrlEl.value = frag.relay;
+    if (frag.code) {
+      shortCodeEl.value = frag.code;
+      // Zero-typing QR pairing: start handshake immediately
+      runHandshake(frag.code);
+    } else {
+      statusEl.textContent = `QR detected for laptop ${frag.hfp}. Enter the 8-character code shown on screen.`;
+      statusEl.className = "msg ok";
+    }
+  } else {
+    relayUrlEl.value = "wss://oziel-relay.oziel-relay.workers.dev";
+    statusEl.textContent = "Open your phone camera and scan the QR code on your laptop in Settings → Phone Remote → Pair phone.";
+    statusEl.className = "msg";
+  }
+
+  pairBtn.addEventListener("click", () => {
+    runHandshake(shortCodeEl.value.trim().toUpperCase());
   });
 
   passkeyBtn.addEventListener("click", async () => {

@@ -230,6 +230,7 @@
         <button class="opt" id="pairPhoneBtn">Pair phone</button>
         <button class="opt" id="backupNowBtn">Back up history</button>
       </div>
+      <div id="pairQrBox" style="display:none;margin-top:8px;padding:12px;border-radius:14px;background:#F8F6F1;width:fit-content;"></div>
       <span id="pairCodeBox" style="font-family:monospace;font-size:13px;color:var(--accent);min-height:1em;word-break:break-all;"></span>
       <div class="opts" id="pairActions"></div>
       <div class="opts" id="deviceList"></div>
@@ -695,25 +696,33 @@ function renderRemote(r) {
 $("pairPhoneBtn").onclick = async () => {
   const r = await api().create_pairing();
   const box = $("pairCodeBox");
+  const qr = $("pairQrBox");
   const acts = $("pairActions");
   if (acts) acts.innerHTML = "";
   if (r.ok) {
-    box.textContent = "Code: " + r.short_code + "  ·  Laptop ID: " + r.host_id + " (expires in 60s)";
+    if (qr && r.qr_svg) {
+      qr.innerHTML = r.qr_svg;
+      qr.style.display = "block";
+    }
+    box.textContent = "Scan this QR with your phone camera (expires in 60s)";
     if (acts && r.qr_url) {
-      opt(acts, "Copy Pairing Link", "Open this full link on your phone", false, async () => {
+      opt(acts, "Copy link instead", "Backup if camera isn't handy", false, async () => {
         try { await navigator.clipboard.writeText(r.qr_url); } catch {}
-        box.textContent = "Copied! Paste the link on your phone and enter code: " + r.short_code;
+        box.textContent = "Copied! Open the link on your phone.";
       });
     }
   } else {
-    box.textContent = r.error || "Could not create code";
+    if (qr) qr.style.display = "none";
+    box.textContent = r.error || "Could not create QR code";
   }
 };
 const _origLiveEvent = window.liveEvent;
 window.liveEvent = function(e) {
   if (e && e.type === "pair.sas_ready") {
     const box = $("pairCodeBox");
+    const qr = $("pairQrBox");
     const acts = $("pairActions");
+    if (qr) qr.style.display = "none";
     if (box) box.textContent = "Confirm match: " + e.sas + "  (" + (e.client_name || "Phone") + ")";
     if (acts) {
       acts.innerHTML = "";

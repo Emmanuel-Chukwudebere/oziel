@@ -299,6 +299,14 @@ class Api:
 
     def create_pairing(self) -> dict:
         offer = self.auth.create_pairing_offer()
+        qr_svg = ""
+        try:
+            import segno
+            qr_svg = segno.make(offer["qr_url"], error="m").svg_inline(
+                scale=4, border=2, dark="#111110", light="#F8F6F1"
+            )
+        except Exception:
+            qr_svg = ""
         return {
             "ok": True,
             "pairing_id": offer["pairing_id"],
@@ -306,6 +314,7 @@ class Api:
             "expires_in": offer["expires_in"],
             "host_id": self.auth.host_fingerprint,
             "qr_url": offer["qr_url"],
+            "qr_svg": qr_svg,
             "pair_page": f"{pairing.DEFAULT_WEB_URL}/pair/",
         }
 

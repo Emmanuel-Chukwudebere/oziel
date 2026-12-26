@@ -256,6 +256,7 @@ class DeviceAuth:
                 "pid": pairing_id,
                 "hfp": self.host_fingerprint,
                 "eph": _b64u(eph_pub),
+                "code": code,
             }
             frag = _b64u(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
             return {
