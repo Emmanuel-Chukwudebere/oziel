@@ -184,6 +184,7 @@ class Api:
         self.provider = GeminiProvider(key) if key else None
         self._live: LiveSession | None = None
         self._window = None  # set by run() before webview.start()
+        self._closing = False
         self._muted = False
         self._wake = wake.WakeListener(self._on_wake_heard)
         self.auth = pairing.DeviceAuth()
@@ -1003,12 +1004,12 @@ class Api:
                     last[e["type"]] = i
             batch = [e for i, e in enumerate(batch)
                      if e.get("type") not in newest_only or last[e["type"]] == i]
-            if batch and self._window:
+            if batch and self._window and not self._closing:
                 js = ";".join(f"liveEvent({json.dumps(e)})" for e in batch)
                 try:
                     self._window.evaluate_js(js)
                 except Exception:
-                    pass  # window closing mid-session
+                    self._closing = True  # window disposed mid-session
             if done:
                 return
 
@@ -1181,6 +1182,7 @@ def run():
         background_color="#101010",
     )
     api._window.events.loaded += lambda: _fit_client(api._window)
+    api._window.events.closing += lambda: setattr(api, "_closing", True)
     api._window.events.closed += api.shutdown
 
     # tray icon: runs in its own thread, survives window hide/show
