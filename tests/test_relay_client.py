@@ -46,6 +46,9 @@ def test_relay_bridge_connects_and_replies_e2ee(tmp_path: Path):
             hub.set_handlers(on_approval=lambda rid, ok: (got_approvals.append((rid, ok)) or {"ok": True}))
 
             async def fake_relay(ws):
+                # Relay receives initial host_online announcement
+                announce = json.loads(await asyncio.wait_for(ws.recv(), timeout=3.0))
+                assert announce["type"] == "relay.host_online"
                 # Relay sends encrypted ping from phone to host
                 env = client_cipher.encrypt(json.dumps({"type": "ping"}).encode("utf-8"))
                 await ws.send(json.dumps(env))
@@ -103,3 +106,35 @@ def test_live_session_feed_pcm_and_on_audio_hook():
         loop.call_soon_threadsafe(loop.stop)
         sess._thread.join(timeout=2.0)
         loop.close()
+
+
+def test_local_audio_mute_and_screenshot_b64_fallback(tmp_path: Path):
+    from oziel import live
+
+    sess = live.LiveSession("fake-key", "sys", lambda _e: None)
+    assert sess._local_audio is True
+    sess.set_local_audio(False)
+    assert sess._local_audio is False
+    sess.set_local_audio(True)
+    assert sess._local_audio is True
+
+    with patch.object(hands._Apps, "_refresh", lambda self: self.ready.set()):
+        auth = pairing.DeviceAuth(devices_path=tmp_path / "devices.json")
+        hub = daemon.OzielHub(
+            auth=auth,
+            audit=daemon.AuditLog(tmp_path / "audit.jsonl"),
+            hand=hands.Hands(),
+        )
+        owners = []
+        hub.set_handlers(on_audio_owner=owners.append)
+        hub.handle_command({"type": "audio.claim"}, source="relay:phone1")
+        assert owners == ["relay:phone1"]
+
+        events = []
+        bins = []
+        hub.subscribe(events.append)
+        hub.subscribe_binary(bins.append)
+        hub.publish_screenshot({"window": "screen", "size_kb": 1}, b"\xff\xd8ABC")
+        assert bins == [bytes([daemon.FRAME_SCREENSHOT]) + b"\xff\xd8ABC"]
+        assert events[-1]["type"] == "eyes.frame_meta"
+        assert events[-1].get("image_b64")

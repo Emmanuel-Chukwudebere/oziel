@@ -575,15 +575,28 @@
       sendCmd({ type: "session.list" });
     };
 
+    let lastShotUrl = null;
+    function markOnline() {
+      setStatus("Online · Private", "online", "online");
+    }
+    function showShotUrl(url, metaText) {
+      if (lastShotUrl) { try { URL.revokeObjectURL(lastShotUrl); } catch {} }
+      lastShotUrl = url.startsWith("blob:") ? url : null;
+      shotImg.src = url;
+      shotWrap.classList.add("show");
+      shotEmpty.style.display = "none";
+      if (metaText) shotMeta.textContent = metaText;
+    }
+
     ws.onmessage = async (ev) => {
       try {
         if (ev.data instanceof ArrayBuffer) {
           const buf = new Uint8Array(ev.data);
+          markOnline();
           if (buf[0] === 0x03) {
             const blob = new Blob([buf.slice(1)], { type: "image/jpeg" });
-            shotImg.src = URL.createObjectURL(blob);
-            shotWrap.classList.add("show");
-            shotEmpty.style.display = "none";
+            showShotUrl(URL.createObjectURL(blob));
+            orbLabel.textContent = "Screenshot received";
           } else if (buf[0] === 0x02) {
             playPcm24k(buf.slice(1));
           }
@@ -603,6 +616,7 @@
           const pt = await cipher.decrypt(msg);
           msg = JSON.parse(new TextDecoder().decode(pt));
         }
+        markOnline();
         if (msg.type === "history") {
           cacheHistoryLocal(msg);
           renderHistory(msg);
@@ -621,7 +635,12 @@
         } else if (msg.type === "tool.done") {
           appendTranscript("done", `${msg.name || "task"} ${msg.ok === false ? "failed" : "finished"}`);
         } else if (msg.type === "eyes.frame_meta") {
-          shotMeta.textContent = `${msg.window || "screen"} · ${msg.size_kb || "?"} KB`;
+          const metaText = `${msg.window || "screen"} · ${msg.size_kb || "?"} KB`;
+          shotMeta.textContent = metaText;
+          if (msg.image_b64) {
+            showShotUrl(`data:image/jpeg;base64,${msg.image_b64}`, metaText);
+            orbLabel.textContent = "Screenshot received";
+          }
         } else if (msg.type === "notice") {
           orbLabel.textContent = msg.text;
         }

@@ -99,6 +99,8 @@ class OzielHub:
         self._on_abort: Callable[[], None] | None = None
         self._on_lock_pc: Callable[[], dict] | None = None
         self._on_approval: Callable[[str, bool], dict] | None = None
+        self._on_audio_owner: Callable[[str], None] | None = None
+        self._last_shot_b64: str | None = None
         self._stream_stop = threading.Event()
         self._stream_thread: threading.Thread | None = None
         self.streaming = False
@@ -109,10 +111,12 @@ class OzielHub:
         on_abort: Callable[[], None] | None = None,
         on_lock_pc: Callable[[], dict] | None = None,
         on_approval: Callable[[str, bool], dict] | None = None,
+        on_audio_owner: Callable[[str], None] | None = None,
     ) -> None:
         self._on_abort = on_abort
         self._on_lock_pc = on_lock_pc
         self._on_approval = on_approval
+        self._on_audio_owner = on_audio_owner
 
     def subscribe_pcm_up(self, fn: Callable[[bytes], None]) -> Callable[[], None]:
         with self._lock:
@@ -187,7 +191,11 @@ class OzielHub:
 
     def publish_screenshot(self, meta: dict, image_bytes: bytes) -> None:
         """Emit metadata JSON + tagged binary frame (0x03) to all clients."""
-        self.publish({"type": "eyes.frame_meta", **meta})
+        import base64
+        payload = {"type": "eyes.frame_meta", **meta}
+        if len(image_bytes) <= 650_000:
+            payload["image_b64"] = base64.b64encode(image_bytes).decode("ascii")
+        self.publish(payload)
         frame = bytes([FRAME_SCREENSHOT]) + image_bytes
         with self._lock:
             subs = list(self._binary_subscribers)
@@ -301,6 +309,11 @@ class OzielHub:
         if kind == "audio.claim":
             with self._lock:
                 self.audio_owner = source
+            if self._on_audio_owner:
+                try:
+                    self._on_audio_owner(source)
+                except Exception:
+                    pass
             self.publish({"type": "audio.owner", "owner": source})
             return {"type": "ack", "action": "audio.claim", "owner": source}
         return {"type": "error", "error": f"unknown command {kind!r}"}

@@ -131,6 +131,7 @@ class LiveSession:
         self._enqueue_fn = None      # set once _main() loop is live
         self._stop_req = threading.Event()
         self._muted = threading.Event()
+        self._local_audio = True  # False when phone claims audio
         self._thread: threading.Thread | None = None
         self.dropped = 0  # mic chunks discarded because upload stalled
         self.sent_bytes = 0       # raw PCM uplink bytes (for accurate token/cost meter)
@@ -210,6 +211,12 @@ class LiveSession:
         PortAudio callbacks never fire into a dying interpreter."""
         if self._thread:
             self._thread.join(timeout)
+
+    def set_local_audio(self, on: bool) -> None:
+        """Enable or mute local laptop speaker playback (e.g. when phone owns audio)."""
+        self._local_audio = bool(on)
+        if not on and self._player is not None:
+            self._player.clear()
 
     def set_muted(self, muted: bool):
         """Mute stops mic upload (privacy + cellular data); session stays up."""
@@ -489,7 +496,8 @@ class LiveSession:
                         if data:
                             pcm = base64.b64decode(data)
                             self.recv_bytes += len(pcm)
-                            player.feed(pcm)
+                            if self._local_audio:
+                                player.feed(pcm)
                             if self._on_audio:
                                 try:
                                     self._on_audio(pcm)

@@ -33,6 +33,8 @@ class RelayBridge:
         self.device_id = device_id
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        self._cached_cipher: pairing.E2EECipher | None = None
+        self._cached_dev_id: str | None = None
         self.connected = False
 
     @property
@@ -40,12 +42,19 @@ class RelayBridge:
         return f"{self.relay_url}/v1/ws/{self.hub.auth.host_fingerprint}?role=host"
 
     def _active_cipher(self, role: str = "host") -> pairing.E2EECipher | None:
-        if self.device_id:
-            return self.hub.auth.get_session_cipher(self.device_id, role=role)
-        devices = self.hub.auth.list_devices()
-        if not devices:
-            return None
-        return self.hub.auth.get_session_cipher(devices[-1]["id"], role=role)
+        target_id = self.device_id
+        if not target_id:
+            devices = self.hub.auth.list_devices()
+            if not devices:
+                return None
+            target_id = devices[-1]["id"]
+        if self._cached_cipher is not None and self._cached_dev_id == target_id:
+            return self._cached_cipher
+        c = self.hub.auth.get_session_cipher(target_id, role=role)
+        if c is not None:
+            self._cached_cipher = c
+            self._cached_dev_id = target_id
+        return c
 
     def start(self) -> None:
         if self._thread and self._thread.is_alive():
@@ -107,6 +116,7 @@ class RelayBridge:
             self.connected = True
             unsub_j = self.hub.subscribe(_enqueue_json)
             unsub_b = self.hub.subscribe_binary(_enqueue_bin)
+            await ws.send(json.dumps({"type": "relay.host_online", "host_online": True}))
 
             async def _writer():
                 while not self._stop.is_set():

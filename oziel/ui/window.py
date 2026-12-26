@@ -198,6 +198,7 @@ class Api:
             on_abort=self._abort_tools,
             on_lock_pc=lambda: self.hands.do_system("lock"),
             on_approval=self._on_remote_approval,
+            on_audio_owner=self._on_audio_owner,
         )
         self.hub.subscribe_pcm_up(self._on_remote_pcm)
         self.hub.subscribe(self._on_hub_event)
@@ -252,6 +253,10 @@ class Api:
 
     def _on_screenshot(self, meta: dict, image_bytes: bytes) -> None:
         self.hub.publish_screenshot(meta, image_bytes)
+
+    def _on_audio_owner(self, owner: str) -> None:
+        if self._live:
+            self._live.set_local_audio(owner == "laptop")
 
     def _on_remote_pcm(self, pcm_bytes: bytes) -> None:
         if self._live and self._live.running:
