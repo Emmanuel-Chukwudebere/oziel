@@ -160,7 +160,7 @@
     statusEl.className = "msg";
     try {
       const kp = await generateX25519Keypair();
-      if (frag && frag.eph && frag.pid) {
+      if (frag && frag.hfp && frag.eph && frag.pid) {
         const { sas, sessionKey } = await deriveSasAndKey(
           kp.privateKey, frag.eph, kp.publicKeyRaw, frag.pid
         );
@@ -178,21 +178,52 @@
           sas,
           paired_at: new Date().toISOString(),
         });
-        statusEl.textContent = "Confirm the matching code on your laptop and click Approve.";
-        statusEl.className = "msg ok";
+        statusEl.textContent = "Sending handshake to your laptop…";
+        statusEl.className = "msg";
+
+        // Send pair.initiate over the relay so the laptop shows Approve immediately
+        try {
+          const wsUrl = `${relay.replace(/\/$/, "")}/v1/ws/${frag.hfp}?role=client`;
+          const ws = new WebSocket(wsUrl);
+          ws.onopen = () => {
+            ws.send(JSON.stringify({
+              type: "pair.initiate",
+              pairing_id: frag.pid,
+              short_code: code,
+              client_pub: kp.publicKeyB64,
+              device_name: name,
+            }));
+          };
+          ws.onmessage = (ev) => {
+            try {
+              const m = JSON.parse(ev.data);
+              if (m.type === "pair.initiated") {
+                if (m.ok) {
+                  statusEl.textContent = "Match the code above on your laptop and click Approve.";
+                  statusEl.className = "msg ok";
+                } else {
+                  statusEl.textContent = m.error || "Pairing rejected by laptop.";
+                  statusEl.className = "msg bad";
+                }
+              } else if (m.type === "pair.approved" && m.pairing_id === frag.pid) {
+                statusEl.textContent = "Paired! Opening Oziel Remote…";
+                statusEl.className = "msg ok";
+                ws.close();
+                setTimeout(() => { location.href = "/remote/"; }, 600);
+              }
+            } catch {}
+          };
+          ws.onerror = () => {
+            statusEl.textContent = "Could not reach relay. Confirm the code on your laptop and try again.";
+            statusEl.className = "msg bad";
+          };
+        } catch {
+          statusEl.textContent = "Confirm the matching code on your laptop and click Approve.";
+          statusEl.className = "msg ok";
+        }
       } else {
-        savePairing({
-          v: 1,
-          short_code: code,
-          device_name: name,
-          relay_url: relay,
-          client_pub: kp.publicKeyB64,
-          paired_at: new Date().toISOString(),
-        });
-        sasCodeEl.textContent = code;
-        sasBox.classList.add("show");
-        statusEl.textContent = "Device key saved. Scan your laptop QR to finish the SAS handshake.";
-        statusEl.className = "msg ok";
+        statusEl.textContent = "Missing laptop link! On your laptop, go to Settings → Phone Remote → Pair phone, tap 'Copy Pairing Link', and open that full link here.";
+        statusEl.className = "msg bad";
       }
     } catch (err) {
       statusEl.textContent = `Could not pair: ${err.message}`;

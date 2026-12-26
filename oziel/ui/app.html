@@ -230,7 +230,8 @@
         <button class="opt" id="pairPhoneBtn">Pair phone</button>
         <button class="opt" id="backupNowBtn">Back up history</button>
       </div>
-      <span id="pairCodeBox" style="font-family:monospace;font-size:13px;color:var(--accent);min-height:1em;"></span>
+      <span id="pairCodeBox" style="font-family:monospace;font-size:13px;color:var(--accent);min-height:1em;word-break:break-all;"></span>
+      <div class="opts" id="pairActions"></div>
       <div class="opts" id="deviceList"></div>
     </div>
     <div class="row"><span class="rlabel">Usage</span>
@@ -694,11 +695,41 @@ function renderRemote(r) {
 $("pairPhoneBtn").onclick = async () => {
   const r = await api().create_pairing();
   const box = $("pairCodeBox");
+  const acts = $("pairActions");
+  if (acts) acts.innerHTML = "";
   if (r.ok) {
-    box.textContent = "Code: " + r.short_code + "  ·  Open " + r.pair_page + " (expires in 60s)";
+    box.textContent = "Code: " + r.short_code + "  ·  Laptop ID: " + r.host_id + " (expires in 60s)";
+    if (acts && r.qr_url) {
+      opt(acts, "Copy Pairing Link", "Open this full link on your phone", false, async () => {
+        try { await navigator.clipboard.writeText(r.qr_url); } catch {}
+        box.textContent = "Copied! Paste the link on your phone and enter code: " + r.short_code;
+      });
+    }
   } else {
     box.textContent = r.error || "Could not create code";
   }
+};
+const _origLiveEvent = window.liveEvent;
+window.liveEvent = function(e) {
+  if (e && e.type === "pair.sas_ready") {
+    const box = $("pairCodeBox");
+    const acts = $("pairActions");
+    if (box) box.textContent = "Confirm match: " + e.sas + "  (" + (e.client_name || "Phone") + ")";
+    if (acts) {
+      acts.innerHTML = "";
+      opt(acts, "Approve " + (e.client_name || "Phone"), "Matches code " + e.sas, true, async () => {
+        const res = await api().approve_pairing(e.pairing_id);
+        if (res.ok) {
+          box.textContent = "Phone paired! It can now connect privately.";
+          acts.innerHTML = "";
+          renderRemote(await api().get_remote_status());
+        } else {
+          box.textContent = res.error || "Could not approve";
+        }
+      });
+    }
+  }
+  if (typeof _origLiveEvent === "function") return _origLiveEvent(e);
 };
 $("backupNowBtn").onclick = async () => {
   const box = $("pairCodeBox");

@@ -200,6 +200,7 @@ class Api:
             on_approval=self._on_remote_approval,
         )
         self.hub.subscribe_pcm_up(self._on_remote_pcm)
+        self.hub.subscribe(self._on_hub_event)
         self.relay = relay_client.RelayBridge(self.hub)
         self.relay.start()
         self.cloud = cloud_sync.CloudBlobSync(self.auth)
@@ -245,6 +246,10 @@ class Api:
             }
 
     # ---- remote phone bridge & private backup ----
+    def _on_hub_event(self, evt: dict) -> None:
+        if evt.get("type") == "pair.sas_ready":
+            self._push_live(evt)
+
     def _on_screenshot(self, meta: dict, image_bytes: bytes) -> None:
         self.hub.publish_screenshot(meta, image_bytes)
 
@@ -299,9 +304,22 @@ class Api:
             "pairing_id": offer["pairing_id"],
             "short_code": offer["short_code"],
             "expires_in": offer["expires_in"],
+            "host_id": self.auth.host_fingerprint,
             "qr_url": offer["qr_url"],
             "pair_page": f"{pairing.DEFAULT_WEB_URL}/pair/",
         }
+
+    def approve_pairing(self, pairing_id: str) -> dict:
+        res = self.auth.approve_pairing(str(pairing_id or ""))
+        if res.get("ok"):
+            self.hub.publish({
+                "type": "pair.approved",
+                "ok": True,
+                "pairing_id": pairing_id,
+                "device_id": res.get("device_id"),
+                "host_id": self.auth.host_fingerprint,
+            })
+        return {**res, "devices": self.auth.list_devices()}
 
     def list_devices(self) -> list[dict]:
         return self.auth.list_devices()

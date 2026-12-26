@@ -84,7 +84,9 @@ class RelayBridge:
         def _enqueue_json(evt: dict):
             try:
                 raw = json.dumps(evt).encode("utf-8")
-                payload = json.dumps(cipher.encrypt(raw)) if cipher else json.dumps(evt)
+                is_pair_plain = evt.get("type") in ("pair.initiated", "pair.approved")
+                active = None if is_pair_plain else (cipher or self._active_cipher(role="host"))
+                payload = json.dumps(active.encrypt(raw)) if active else json.dumps(evt)
                 loop.call_soon_threadsafe(out_q.put_nowait, payload)
             except Exception:
                 pass
@@ -124,6 +126,18 @@ class RelayBridge:
                         continue
                     if msg.get("type") in ("relay.status", "relay.host_online"):
                         continue
+                    # Single-use 60s pairing handshake (verified by short code + X25519)
+                    if msg.get("type") == "pair.initiate":
+                        res = self.hub.auth.initiate_pairing(
+                            str(msg.get("pairing_id") or ""),
+                            str(msg.get("short_code") or ""),
+                            str(msg.get("client_pub") or ""),
+                            str(msg.get("device_name") or "Phone Browser"),
+                        )
+                        if res.get("ok"):
+                            self.hub.publish({"type": "pair.sas_ready", **res})
+                        await ws.send(json.dumps({"type": "pair.initiated", **res}))
+                        continue
                     if "ct" in msg:
                         active = cipher or self._active_cipher(role="host")
                         if not active:
@@ -141,7 +155,8 @@ class RelayBridge:
                         f"relay:{self.device_id or 'paired'}",
                     )
                     reply_bytes = json.dumps(reply).encode("utf-8")
-                    out = json.dumps(cipher.encrypt(reply_bytes)) if cipher else json.dumps(reply)
+                    active = cipher or self._active_cipher(role="host")
+                    out = json.dumps(active.encrypt(reply_bytes)) if active else json.dumps(reply)
                     await ws.send(out)
             finally:
                 self.connected = False
