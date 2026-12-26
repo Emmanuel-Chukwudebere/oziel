@@ -198,6 +198,7 @@ class Api:
             on_abort=self._abort_tools,
             on_lock_pc=lambda: self.hands.do_system("lock"),
         )
+        self.hub.subscribe_pcm_up(self._on_remote_pcm)
         self.relay = relay_client.RelayBridge(self.hub)
         self.relay.start()
         self.cloud = cloud_sync.CloudBlobSync(self.auth)
@@ -245,6 +246,10 @@ class Api:
     # ---- remote phone bridge & private backup ----
     def _on_screenshot(self, meta: dict, image_bytes: bytes) -> None:
         self.hub.publish_screenshot(meta, image_bytes)
+
+    def _on_remote_pcm(self, pcm_bytes: bytes) -> None:
+        if self._live and self._live.running:
+            self._live.feed_pcm(pcm_bytes)
 
     def _abort_tools(self) -> None:
         if self._live:
@@ -485,6 +490,7 @@ class Api:
             on_tool=self._on_tool,
             kickoff=kickoff,
             on_speech=self._heard_speech if self._voice_verified else None,
+            on_audio=self.hub.publish_pcm_down,
         )
         self._live.start()
         return {"ok": True}

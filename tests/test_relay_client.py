@@ -76,3 +76,30 @@ def test_relay_bridge_connects_and_replies_e2ee(tmp_path: Path):
                 assert got_approvals == [("req-1", True)]
 
     asyncio.run(_run())
+
+
+def test_live_session_feed_pcm_and_on_audio_hook():
+    import threading
+    from oziel import live
+
+    received = []
+    sess = live.LiveSession("fake-key", "sys", lambda _e: None, on_audio=received.append)
+    # Before loop starts, feed_pcm safely returns False
+    assert sess.feed_pcm(b"\x00\x01") is False
+
+    # Simulate live loop accepting injected remote PCM
+    loop = asyncio.new_event_loop()
+    injected = []
+    sess._loop = loop
+    sess._enqueue_fn = injected.append
+    sess._thread = threading.Thread(target=loop.run_forever, daemon=True)
+    sess._thread.start()
+    try:
+        assert sess.feed_pcm(b"\x10\x20\x30\x40") is True
+        import time
+        time.sleep(0.05)
+        assert injected == [b"\x10\x20\x30\x40"]
+    finally:
+        loop.call_soon_threadsafe(loop.stop)
+        sess._thread.join(timeout=2.0)
+        loop.close()

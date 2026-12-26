@@ -16,11 +16,13 @@ import java.util.concurrent.TimeUnit
 class RelayClient(
     private val relayUrl: String = DEFAULT_RELAY_URL,
     private val hostId: String,
+    sessionKey: ByteArray? = null,
     private val onStatus: (String) -> Unit,
     private val onJson: (JSONObject) -> Unit,
     private val onScreenshot: (ByteArray) -> Unit,
     private val onPcmDown: (ByteArray) -> Unit,
 ) {
+    private val cipher: E2EECipher? = sessionKey?.let { E2EECipher(it, role = "client") }
     private val client = OkHttpClient.Builder()
         .pingInterval(20, TimeUnit.SECONDS)
         .build()
@@ -42,7 +44,16 @@ class RelayClient(
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
-                runCatching { onJson(JSONObject(text)) }
+                runCatching {
+                    val obj = JSONObject(text)
+                    val active = cipher
+                    if (active != null && obj.has("ct") && obj.has("ctr")) {
+                        val pt = active.decrypt(obj)
+                        onJson(JSONObject(String(pt, Charsets.UTF_8)))
+                    } else {
+                        onJson(obj)
+                    }
+                }
             }
 
             override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
@@ -64,7 +75,15 @@ class RelayClient(
         })
     }
 
-    fun sendCommand(obj: JSONObject): Boolean = ws?.send(obj.toString()) ?: false
+    fun sendCommand(obj: JSONObject): Boolean {
+        val active = cipher
+        val payload = if (active != null) {
+            active.encrypt(obj.toString().toByteArray(Charsets.UTF_8)).toString()
+        } else {
+            obj.toString()
+        }
+        return ws?.send(payload) ?: false
+    }
 
     fun sendPcmUp(pcm16k: ByteArray): Boolean {
         val frame = ByteArray(1 + pcm16k.size)

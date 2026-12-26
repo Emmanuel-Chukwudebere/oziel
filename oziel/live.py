@@ -115,7 +115,8 @@ class LiveSession:
                  echo_guard: bool = False, model: str = MODEL,
                  voice: str | None = None, tools: list | None = None,
                  on_tool=None, kickoff: str | None = None,
-                 idle_sleep: float | None = None, on_speech=None):
+                 idle_sleep: float | None = None, on_speech=None,
+                 on_audio=None):
         self._key = api_key
         self._system = system
         self._emit = on_event
@@ -126,6 +127,8 @@ class LiveSession:
         self._on_tool = on_tool      # callable(name, args) -> dict, any thread
         self._kickoff = kickoff      # hidden first turn so Oziel speaks first
         self._on_speech = on_speech  # callable(pcm bytes): the gated mic audio
+        self._on_audio = on_audio    # callable(pcm bytes): 24 kHz downlink audio
+        self._enqueue_fn = None      # set once _main() loop is live
         self._stop_req = threading.Event()
         self._muted = threading.Event()
         self._thread: threading.Thread | None = None
@@ -149,6 +152,17 @@ class LiveSession:
             return
         async with lock:
             await ws.send(msg)
+
+    def feed_pcm(self, pcm: bytes) -> bool:
+        """Any thread: inject 16 kHz mono int16 PCM from a remote phone mic."""
+        loop, fn = self._loop, self._enqueue_fn
+        if not (loop and fn and pcm and self.running):
+            return False
+        try:
+            loop.call_soon_threadsafe(fn, pcm)
+            return True
+        except RuntimeError:
+            return False
 
     def send_text(self, text: str) -> bool:
         """Any thread: slip a text turn into the conversation (tool results
@@ -287,6 +301,7 @@ class LiveSession:
             mic.start()
             send_lock = asyncio.Lock()
             self._loop, self._ws, self._send_lock = loop, ws, send_lock
+            self._enqueue_fn = _enqueue
             self._ui_lock = asyncio.Lock()
             self._emit({"type": "state", "value": "listening"})
             if self._kickoff:
@@ -475,6 +490,11 @@ class LiveSession:
                             pcm = base64.b64decode(data)
                             self.recv_bytes += len(pcm)
                             player.feed(pcm)
+                            if self._on_audio:
+                                try:
+                                    self._on_audio(pcm)
+                                except Exception:
+                                    pass
                             if not speaking:
                                 speaking = True
                                 self._emit({"type": "state", "value": "speaking"})
