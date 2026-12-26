@@ -115,7 +115,8 @@ class RelayBridge:
             try:
                 async for raw in ws:
                     if isinstance(raw, bytes):
-                        # Binary PCM uplink (0x01) — ready for full voice relay mux
+                        if raw and raw[0] == daemon.FRAME_PCM_UP:
+                            self.hub.feed_pcm_up(raw[1:])
                         continue
                     try:
                         msg = json.loads(raw)

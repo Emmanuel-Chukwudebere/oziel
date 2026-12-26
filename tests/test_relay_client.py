@@ -40,6 +40,10 @@ def test_relay_bridge_connects_and_replies_e2ee(tmp_path: Path):
                 hand=hands.Hands(),
             )
             got_reply = {}
+            got_pcm = []
+            hub.subscribe_pcm_up(got_pcm.append)
+            got_approvals = []
+            hub.set_handlers(on_approval=lambda rid, ok: (got_approvals.append((rid, ok)) or {"ok": True}))
 
             async def fake_relay(ws):
                 # Relay sends encrypted ping from phone to host
@@ -48,6 +52,16 @@ def test_relay_bridge_connects_and_replies_e2ee(tmp_path: Path):
                 raw = await asyncio.wait_for(ws.recv(), timeout=3.0)
                 pt = client_cipher.decrypt(json.loads(raw))
                 got_reply.update(json.loads(pt.decode("utf-8")))
+
+                # Relay sends binary 0x01 PCM uplink frame from phone mic
+                await ws.send(bytes([daemon.FRAME_PCM_UP]) + b"\x01\x02\x03\x04")
+
+                # Relay sends encrypted approval.respond from phone Approval Card
+                env2 = client_cipher.encrypt(
+                    json.dumps({"type": "approval.respond", "id": "req-1", "approved": True}).encode("utf-8")
+                )
+                await ws.send(json.dumps(env2))
+                await asyncio.wait_for(ws.recv(), timeout=3.0)
 
             async with websockets.serve(fake_relay, "127.0.0.1", 0) as srv:
                 port = srv.sockets[0].getsockname()[1]
@@ -58,5 +72,7 @@ def test_relay_bridge_connects_and_replies_e2ee(tmp_path: Path):
                 )
                 await bridge._connect_once()
                 assert got_reply["type"] == "pong"
+                assert got_pcm == [b"\x01\x02\x03\x04"]
+                assert got_approvals == [("req-1", True)]
 
     asyncio.run(_run())

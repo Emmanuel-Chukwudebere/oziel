@@ -95,8 +95,10 @@ class OzielHub:
         self._lock = threading.RLock()
         self._subscribers: list[Callable[[dict], None]] = []
         self._binary_subscribers: list[Callable[[bytes], None]] = []
+        self._pcm_up_subscribers: list[Callable[[bytes], None]] = []
         self._on_abort: Callable[[], None] | None = None
         self._on_lock_pc: Callable[[], dict] | None = None
+        self._on_approval: Callable[[str, bool], dict] | None = None
         self._stream_stop = threading.Event()
         self._stream_thread: threading.Thread | None = None
         self.streaming = False
@@ -106,9 +108,43 @@ class OzielHub:
         self,
         on_abort: Callable[[], None] | None = None,
         on_lock_pc: Callable[[], dict] | None = None,
+        on_approval: Callable[[str, bool], dict] | None = None,
     ) -> None:
         self._on_abort = on_abort
         self._on_lock_pc = on_lock_pc
+        self._on_approval = on_approval
+
+    def subscribe_pcm_up(self, fn: Callable[[bytes], None]) -> Callable[[], None]:
+        with self._lock:
+            self._pcm_up_subscribers.append(fn)
+
+        def _unsub():
+            with self._lock:
+                if fn in self._pcm_up_subscribers:
+                    self._pcm_up_subscribers.remove(fn)
+
+        return _unsub
+
+    def feed_pcm_up(self, pcm_bytes: bytes) -> None:
+        """Route incoming 16 kHz mono int16 PCM uplink audio from phone/PWA."""
+        with self._lock:
+            subs = list(self._pcm_up_subscribers)
+        for fn in subs:
+            try:
+                fn(pcm_bytes)
+            except Exception:
+                pass
+
+    def publish_pcm_down(self, pcm_bytes: bytes) -> None:
+        """Send 24 kHz mono int16 PCM downlink audio (0x02) to remote clients."""
+        frame = bytes([FRAME_PCM_DOWN]) + pcm_bytes
+        with self._lock:
+            subs = list(self._binary_subscribers)
+        for fn in subs:
+            try:
+                fn(frame)
+            except Exception:
+                pass
 
     def subscribe(self, fn: Callable[[dict], None]) -> Callable[[], None]:
         with self._lock:
@@ -252,6 +288,16 @@ class OzielHub:
                 res = self.hands.do_system("lock")
             self.audit.append("system.lock", source, bool(res.get("ok")), "locked PC")
             return {"type": "ack", "action": "system.lock", **res}
+        if kind == "approval.respond":
+            req_id = str(cmd.get("id") or cmd.get("request_id") or "")
+            approved = bool(cmd.get("approved"))
+            if self._on_approval:
+                res = self._on_approval(req_id, approved)
+            else:
+                res = {"ok": True, "id": req_id, "approved": approved}
+            self.audit.append("approval.respond", source, bool(res.get("ok")), f"{req_id} approved={approved}")
+            self.publish({"type": "approval.resolved", "id": req_id, "approved": approved})
+            return {"type": "ack", "action": "approval.respond", **res}
         if kind == "audio.claim":
             with self._lock:
                 self.audio_owner = source
